@@ -41,6 +41,10 @@ pub fn build(b: *std.Build) void {
     platform_mod.linkSystemLibrary("xcb-shm", .{});
     platform_mod.linkSystemLibrary("xcb-keysyms", .{});
     platform_mod.linkSystemLibrary("xcb-image", .{});
+
+    // El backend X11 declara `shmget`/`shmdt`/`shmctl` como `extern "c"` y usa
+    // `std.heap.c_allocator`, así que este flag siempre fue necesario: cualquier
+    // programa que importe `platform` no compila sin él.
     platform_mod.link_libc = true;
 
     // ------------------------------------------------------------------
@@ -78,6 +82,24 @@ pub fn build(b: *std.Build) void {
         .dependOn(&run_image.step);
 
     // ------------------------------------------------------------------
+    // Benchmark headless: mide el costo sin necesidad de ventana
+    // ------------------------------------------------------------------
+    const bench_headless_exe = b.addExecutable(.{
+        .name = "zui-bench-headless",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/bench_headless.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zui", .module = zui_mod }},
+        }),
+    });
+
+    const run_bench_headless = b.addRunArtifact(bench_headless_exe);
+    b.step("run-bench-headless", "Run the headless benchmark (no display needed)")
+        .dependOn(&run_bench_headless.step);
+    b.installArtifact(bench_headless_exe);
+
+    // ------------------------------------------------------------------
     // Ejemplos con ventana
     // ------------------------------------------------------------------
     const Example = struct {
@@ -89,6 +111,8 @@ pub fn build(b: *std.Build) void {
     const examples = [_]Example{
         .{ .name = "zui-sdl3", .source = "examples/sdl3.zig", .description = "SDL3 window example" },
         .{ .name = "zui-x11", .source = "examples/x11.zig", .description = "X11/xcb window example" },
+        .{ .name = "zui-lowercase", .source = "examples/lowercase.zig", .description = "Lowercase font demonstration" },
+        .{ .name = "zui-measure", .source = "examples/measure.zig", .description = "Text measurement demonstration" },
     };
 
     for (examples) |example| {
@@ -107,11 +131,11 @@ pub fn build(b: *std.Build) void {
 
         // Building needs no display; running does. They are separate steps so
         // `zig build` works on a headless machine and CI.
-        const build_step_name = if (std.mem.eql(u8, example.name, "zui-sdl3")) "sdl3" else "x11";
+        const build_step_name = if (std.mem.eql(u8, example.name, "zui-sdl3")) "sdl3" else if (std.mem.eql(u8, example.name, "zui-x11")) "x11" else if (std.mem.eql(u8, example.name, "zui-measure")) "measure" else "lowercase";
         b.step(build_step_name, b.fmt("Build the {s}", .{example.description}))
             .dependOn(&exe.step);
 
-        const run_step_name = if (std.mem.eql(u8, example.name, "zui-sdl3")) "run-sdl3" else "run-x11";
+        const run_step_name = if (std.mem.eql(u8, example.name, "zui-sdl3")) "run-sdl3" else if (std.mem.eql(u8, example.name, "zui-x11")) "run-x11" else if (std.mem.eql(u8, example.name, "zui-measure")) "run-measure" else "run-lowercase";
         const run = b.addRunArtifact(exe);
         b.step(run_step_name, b.fmt("Run the {s} (needs a display)", .{example.description}))
             .dependOn(&run.step);
@@ -181,6 +205,69 @@ pub fn build(b: *std.Build) void {
     b.step("run-readme", "Run the example printed in README.md (needs a display)")
         .dependOn(&run_readme.step);
     b.installArtifact(readme_exe);
+
+    // ------------------------------------------------------------------
+    // Ejemplo de texto multi-línea
+    // ------------------------------------------------------------------
+    const multiline_exe = b.addExecutable(.{
+        .name = "zui-multiline",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/multiline.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "zui", .module = zui_mod },
+                .{ .name = "platform", .module = platform_mod },
+            },
+        }),
+    });
+
+    const run_multiline = b.addRunArtifact(multiline_exe);
+    b.step("run-multiline", "Run the multi-line text example (needs a display)")
+        .dependOn(&run_multiline.step);
+    b.installArtifact(multiline_exe);
+
+    // ------------------------------------------------------------------
+    // Ejemplo de entrada de texto (formulario con TextField y Button)
+    // ------------------------------------------------------------------
+    const textfield_exe = b.addExecutable(.{
+        .name = "zui-textfield",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/textfield.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "zui", .module = zui_mod },
+                .{ .name = "platform", .module = platform_mod },
+            },
+        }),
+    });
+
+    const run_textfield = b.addRunArtifact(textfield_exe);
+    b.step("run-textfield", "Run the text input example (needs a display)")
+        .dependOn(&run_textfield.step);
+    b.installArtifact(textfield_exe);
+
+    // ------------------------------------------------------------------
+    // Ejemplo de scroll (lista con wheel y drag)
+    // ------------------------------------------------------------------
+    const scroll_exe = b.addExecutable(.{
+        .name = "zui-scroll",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/scroll.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "zui", .module = zui_mod },
+                .{ .name = "platform", .module = platform_mod },
+            },
+        }),
+    });
+
+    const run_scroll = b.addRunArtifact(scroll_exe);
+    b.step("run-scroll", "Run the scroll example (needs a display)")
+        .dependOn(&run_scroll.step);
+    b.installArtifact(scroll_exe);
 
     // ------------------------------------------------------------------
     // Instalación: `zig build` deja los binarios en zig-out/bin

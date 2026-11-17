@@ -26,6 +26,7 @@ const std = @import("std");
 const geometry = @import("geometry.zig");
 const color = @import("color.zig");
 const component = @import("component.zig");
+const events_mod = @import("events.zig");
 const layout_mod = @import("layout.zig");
 const paint_mod = @import("paint.zig");
 const theme_mod = @import("theme.zig");
@@ -103,6 +104,10 @@ pub const App = struct {
     renderer: Renderer,
     surface: ?Surface = null,
     stats: Stats = .{},
+    /// Interaction summary used for hover and press feedback when painting.
+    /// Set it from the dispatch state before rendering:
+    /// `app.interaction = dispatch_state.interaction();`
+    interaction: events_mod.Interaction = .none,
 
     /// Creates the runtime. On failure nothing is left allocated.
     pub fn init(gpa: std.mem.Allocator, options: Options) Error!App {
@@ -155,7 +160,7 @@ pub const App = struct {
         const model = try app.engine.layout(root, target);
 
         app.renderer.clear(app.theme.palette.background);
-        paint_mod.paint(model, &app.renderer, app.theme);
+        paint_mod.paint(model, &app.renderer, app.theme, app.interaction);
 
         app.stats.frames += 1;
         app.stats.last_size = model.size;
@@ -316,6 +321,81 @@ test "renderFrame paints components over the background" {
     const model = try app.renderFrame(root);
     try std.testing.expectEqual(@as(f32, 20), model.size.width);
     try std.testing.expect(Color.eql(Color.fromRgb(0x00FF00), app.renderer.getPixel(10, 10)));
+}
+
+test "input state survives ordinary redraws" {
+    var buffer: [32]u8 = undefined;
+    var field_state = component.TextFieldState.init(&buffer);
+
+    var app = try App.init(std.testing.allocator, .{
+        .surface_size = Size.init(60, 20),
+    });
+    defer app.deinit();
+
+    var storage: Node = undefined;
+    const root1 = component.TextField.node(
+        &storage,
+        component.Key.init(1),
+        component.Modifier.none.withSize(60, 20),
+        &field_state,
+        .{},
+    );
+    const model = try app.renderFrame(root1);
+
+    // Type into the field through ordinary event dispatch.
+    var dispatch_state = events_mod.State.empty;
+    _ = events_mod.dispatch(&dispatch_state, model, .{ .pointer_down = .{ .position = geometry.Point.init(1, 5), .button = .left } });
+    _ = events_mod.dispatch(&dispatch_state, model, .{ .key_down = .{ .key = .character, .codepoint = 'h' } });
+    _ = events_mod.dispatch(&dispatch_state, model, .{ .key_down = .{ .key = .character, .codepoint = 'i' } });
+
+    // Rebuild the tree from scratch and redraw twice: a plain redraw with no
+    // reactive state anywhere.
+    var storage2: Node = undefined;
+    const root2 = component.TextField.node(
+        &storage2,
+        component.Key.init(1),
+        component.Modifier.none.withSize(60, 20),
+        &field_state,
+        .{},
+    );
+    _ = try app.renderFrame(root2);
+    _ = try app.renderFrame(root2);
+
+    // The text, the cursor and the focus all survived.
+    try std.testing.expectEqualStrings("hi", field_state.text());
+    try std.testing.expectEqual(@as(usize, 2), field_state.cursor);
+    try std.testing.expect(field_state.focused);
+}
+
+test "scroll position survives ordinary redraws" {
+    var child_storage: Node = undefined;
+    const child = component.Spacer.node(&child_storage, component.Key.init(1), Size.square(200));
+    var scroll_state = component.ScrollState{ .offset = 60 };
+    var storage: Node = undefined;
+    const root1 = component.Scroll.node(&storage, component.Key.init(2), component.Modifier.none.withSize(60, 50), &scroll_state, child);
+
+    var app = try App.init(std.testing.allocator, .{
+        .surface_size = Size.init(60, 50),
+    });
+    defer app.deinit();
+
+    var model = try app.renderFrame(root1);
+
+    // Scroll through ordinary event dispatch.
+    var dispatch_state = events_mod.State.empty;
+    _ = events_mod.dispatch(&dispatch_state, model, .{ .pointer_scrolled = .{ .position = geometry.Point.init(30, 25), .delta_y = 1 } });
+    try std.testing.expectEqual(@as(f32, 120), scroll_state.offset);
+
+    // Rebuild the tree from scratch and redraw twice: a plain redraw with no
+    // reactive state anywhere.
+    var storage2: Node = undefined;
+    const root2 = component.Scroll.node(&storage2, component.Key.init(2), component.Modifier.none.withSize(60, 50), &scroll_state, child);
+    model = try app.renderFrame(root2);
+    model = try app.renderFrame(root2);
+
+    // The scroll position survived and still moves the child.
+    try std.testing.expectEqual(@as(f32, 120), scroll_state.offset);
+    try std.testing.expectEqual(@as(f32, -120), model.find(child).?.rect.y);
 }
 
 test "renderFrame counts frames and records the laid-out size" {
@@ -686,4 +766,45 @@ test "the runtime can be restarted after deinit" {
     defer second.deinit();
     _ = try second.renderFrame(root);
     try std.testing.expectEqual(@as(usize, 1), second.stats.frames);
+}
+
+test "renderFrame allocates zero bytes in steady state" {
+    // Uses a FailingAllocator with fail_index = max to track allocations
+    // without ever failing. This verifies zero allocations in steady state.
+    var counting = std.testing.FailingAllocator.init(std.testing.allocator, .{
+        .fail_index = std.math.maxInt(usize),
+    });
+    const gpa = counting.allocator();
+
+    var app = try App.init(gpa, .{
+        .surface_size = Size.init(640, 420),
+        .theme = Theme.light,
+    });
+    defer app.deinit();
+
+    // Warm-up frame: allocates framebuffer, layout arena backing storage.
+    var storage: Node = undefined;
+    const root = component.Box.node(
+        &storage,
+        component.Key.none,
+        component.Modifier.none.withSize(640, 420).withBackground(Theme.light.palette.background),
+        null,
+        .start,
+        .start,
+    );
+    _ = try app.renderFrame(root);
+
+    // Reset counter; steady-state frames must not allocate.
+    counting.allocated_bytes = 0;
+    counting.allocations = 0;
+
+    // Second frame: same tree, same size → zero allocations expected.
+    _ = try app.renderFrame(root);
+    try std.testing.expectEqual(@as(usize, 0), counting.allocated_bytes);
+    try std.testing.expectEqual(@as(usize, 0), counting.allocations);
+
+    // Third frame: still zero.
+    _ = try app.renderFrame(root);
+    try std.testing.expectEqual(@as(usize, 0), counting.allocated_bytes);
+    try std.testing.expectEqual(@as(usize, 0), counting.allocations);
 }

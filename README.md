@@ -11,7 +11,7 @@ const root = zui.Box.node(&storage.root, key, modifier, &child, .start, .start);
 ```
 
 **Status:** Phase 1 complete · Pre-release  
-Targets **Zig 0.17.0** on Linux (X11 + Wayland verified).
+Targets **Zig 0.17.1** on Linux (X11 + Wayland verified).
 
 ---
 
@@ -28,7 +28,7 @@ ZUI takes the opposite stance:
 
 ## Features
 
-- Declarative composition (`Box`, `Row`, `Column`, `Text`, `Button`, `Spacer`)
+- Declarative composition (`Box`, `Row`, `Column`, `Text`, `TextField`, `Button`, `Spacer`)
 - Real layout engine (measure + place, padding, spacing, alignment, constraints)
 - Stable component identity via caller-supplied `Key`s
 - Software rendering (RGBA framebuffer)
@@ -36,23 +36,44 @@ ZUI takes the opposite stance:
 - Blocking event loop — idle windows use ~0 % CPU
 - Typed theming (colors, text styles, spacing as values)
 
+### Current status
+
+**Done**
+- [x] Window + input (X11 / Wayland)
+- [x] Layout engine (Box, Row, Column, Spacer)
+- [x] Software renderer
+- [x] Basic components (Text, Button…)
+- [x] Blocking event loop
+- [x] Single-line text input (editing, cursor, Tab focus)
+
+**In progress / Next**
+- [ ] Scrolling
+- [ ] Better text rendering
+- [ ] Real application examples
+
+**Later**
+- [ ] Reactive state
+- [ ] Hot Reload
+
 ## Getting started
 
 ```bash
 git clone <repository> zui
 cd zui
-zig build test          # 161 tests, no display needed
-zig build               # six binaries in zig-out/bin
+zig build test          # 174 core tests, no display needed
+zig build               # eleven binaries in zig-out/bin
 ```
 
 ```bash
 zig build run-x11       # pure xcb
 zig build run-sdl3      # SDL3 (X11 or Wayland)
 zig build run-counter
+zig build run-textfield # text input: editing, caret, Tab focus
+zig build run-multiline # hard line breaks, line height, elision
 zig build image         # headless → PPM
 ```
 
-Requires Zig 0.17.0. Windowed examples need either the xcb libraries or SDL3. The core itself needs neither.
+Requires Zig 0.17.1. Windowed examples need either the xcb libraries or SDL3. The core itself needs neither.
 
 ## Usage
 
@@ -180,7 +201,7 @@ The split is intentional: the framework core can never accidentally depend on a 
 | `geometry.zig` | `Point`, `Size`, `Rect`, `EdgeInsets`, `Constraints` |
 | `color.zig` | RGBA color, palettes |
 | `theme.zig` | Theme, text styles, spacing |
-| `component.zig` | `Node`, `Key`, `Modifier` and the six components |
+| `component.zig` | `Node`, `Key`, `Modifier` and the seven components |
 | `layout.zig` | Measure + place engine |
 | `text.zig` | Built-in 5x7 bitmap font, UTF-8 measurement |
 | `render/software.zig` | RGBA framebuffer, fills, strokes, glyphs |
@@ -198,28 +219,32 @@ The split is intentional: the framework core can never accidentally depend on a 
 | Linux / X11       | SDL3        | Verified                                    |
 | macOS / Windows   | —           | Not evaluated                               |
 
-Only Zig 0.17.0 is tested.
+Only Zig 0.17.1 is tested.
+
+Native libraries are linked, not vendored, while the C bindings are pinned
+generated source. Regenerate them after upgrading SDL3 or the xcb libraries:
+see `docs/UPGRADING.md`.
 
 ## Known limitations
 
 - No reactive state or Hot Reload yet (Phase 2 / 3)
 - Linux only
 - ASCII text only (bitmap font)
-- No scrolling, text input, images, or animations
+- No scrolling, image loading, or animations yet: text input exists and works, the other three are planned (see the component table)
 - Fixed-size layouts (no weights)
 
 ## Supported components
 
 | Component | Status | Notes |
 | --- | --- | --- |
-| `Text` | Working | ASCII only; lowercase folds to uppercase |
+| `Text` | Working | ASCII only; lowercase has distinct glyphs, not folded uppercase |
 | `Button` | Working | Label, click handler, enabled flag |
 | `Row` | Working | Fixed spacing; no weight distribution |
 | `Column` | Working | Fixed spacing; no weight distribution |
 | `Box` | Working | Single child, background, border, alignment |
 | `Spacer` | Working | Fixed empty space; `null` measures as zero, not flexible |
 | Scrollable | Planned | Not in the MVP |
-| Text field | Planned | Phase 2 |
+| Text field | Working | Single line; edit, cursor, Home/End, Tab focus, click to place cursor. No selection or clipboard |
 | Image | Planned | No resource loading yet |
 | Checkbox / Slider / Tabs | Planned | Not in the MVP |
 | Animations | Planned | Not in the MVP |
@@ -258,8 +283,8 @@ zig build run-benchmark -Doptimize=ReleaseFast
 | `docs/PROJECT.md`           | Problem, solution, scope          |
 | `docs/ARCHITECTURE.md`      | Layers and execution model        |
 | `docs/RESOURCE-OWNERSHIP.md`| Who allocates and frees what      |
-| `docs/ROADMAP.md`           | Three-phase plan                  |
 | `docs/BENCHMARKS.md`        | Measured results                  |
+| `docs/UPGRADING.md`         | Upgrading Native Dependencies     |
 
 ## Contributing
 

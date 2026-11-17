@@ -45,8 +45,13 @@ pub const Theme = theme_mod.Theme;
 pub const Error = error{
     /// The node (or one of its descendants) failed its own validity check.
     InvalidNode,
+    /// The node tree exceeds the maximum allowed depth (256).
+    TreeTooDeep,
     OutOfMemory,
 };
+
+/// Maximum allowed tree depth to prevent stack overflow.
+pub const MAX_DEPTH: u8 = 255;
 
 pub const Options = struct {
     theme: Theme = Theme.light,
@@ -60,7 +65,8 @@ const Measured = struct {
     node: *const Node,
     size: Size,
     children: []const *Measured = &.{},
-    /// Child of a `box`, kept separately because a box has at most one.
+    /// Single child of a `box` or `scroll`, kept separately because they have
+    /// at most one.
     box_child: ?*Measured = null,
     /// Size of the content box, i.e. the size without padding.
     content_size: Size = .zero,
@@ -73,12 +79,20 @@ pub const Placed = struct {
     rect: Rect,
     /// Content box: `rect` shrunk by the node's padding.
     content: Rect,
+    /// Region this node is visible through: the intersection of every ancestor
+    /// content box. Hit-testing uses it so content clipped away (for example
+    /// scrolled out of a viewport) cannot receive pointer input.
+    clip: Rect,
+    /// Nesting depth within the layout tree (0 = root).
+    depth: u16 = 0,
 };
 
 pub const Model = struct {
     items: []const Placed,
     /// Size of the laid-out root.
     size: Size,
+    /// Layout generation from the engine that produced this model.
+    generation: u64 = 0,
 
     /// Last placement for a node, or null when it was not part of the frame.
     /// Linear scan: models are small and this is only used by tests and by
@@ -86,6 +100,15 @@ pub const Model = struct {
     pub fn find(model: Model, node: *const Node) ?Placed {
         for (model.items) |item| {
             if (item.node == node) return item;
+        }
+        return null;
+    }
+
+    /// Find placement by stable Key. Linear scan, models are small.
+    pub fn findByKey(model: Model, key: component.Key) ?Placed {
+        if (key.value == 0) return null; // Key.none is never stored
+        for (model.items) |item| {
+            if (item.node.key.value == key.value) return item;
         }
         return null;
     }
@@ -98,17 +121,21 @@ pub const Engine = struct {
     arena: std.heap.ArenaAllocator,
     options: Options,
     items: std.ArrayList(Placed) = .empty,
+    /// Monotonically increasing counter, incremented on each layout.
+    /// Used to detect stale references across frames.
+    generation: u64 = 0,
 
     pub fn init(gpa: std.mem.Allocator, options: Options) Engine {
+        const arena = std.heap.ArenaAllocator.init(gpa);
         return .{
             .gpa = gpa,
-            .arena = std.heap.ArenaAllocator.init(gpa),
+            .arena = arena,
             .options = options,
+            .items = std.ArrayList(Placed){ .items = &.{}, .capacity = 0, .pointer_stability = .{} },
         };
     }
 
     pub fn deinit(engine: *Engine) void {
-        engine.items.deinit(engine.gpa);
         engine.arena.deinit();
         engine.* = undefined;
     }
@@ -121,15 +148,19 @@ pub const Engine = struct {
         // Reset per-frame storage. Keeping the arena's backing allocation means
         // steady-state frames do not hit the allocator at all.
         _ = engine.arena.reset(.retain_capacity);
-        engine.items.clearRetainingCapacity();
+        // items slice is invalid after arena reset; assign fresh empty ArrayList.
+        engine.items = std.ArrayList(Placed){ .items = &.{}, .capacity = 0, .pointer_stability = .{} };
 
         const constraints = Constraints.loose(viewport_size);
-        const measured = try engine.measureNode(root, constraints);
-        try engine.placeNode(measured, Rect.init(0, 0, measured.size.width, measured.size.height));
+        const measured = try engine.measureNode(root, constraints, 0);
+        try engine.placeNode(measured, Rect.init(0, 0, measured.size.width, measured.size.height), Rect.fromSize(viewport_size), 0);
+
+        engine.generation += 1;
 
         return .{
             .items = engine.items.items,
             .size = measured.size,
+            .generation = engine.generation,
         };
     }
 
@@ -137,7 +168,14 @@ pub const Engine = struct {
         return engine.arena.allocator();
     }
 
-    fn measureNode(engine: *Engine, node: *const Node, constraints: Constraints) Error!*Measured {
+    /// Appends a placed item using the arena allocator (no per-frame allocations
+    /// in steady state).
+    fn appendItem(engine: *Engine, item: Placed) Error!void {
+        try engine.items.append(engine.arenaAllocator(), item);
+    }
+
+    fn measureNode(engine: *Engine, node: *const Node, constraints: Constraints, depth: u16) Error!*Measured {
+        if (depth > MAX_DEPTH) return Error.TreeTooDeep;
         if (!node.isValid()) return Error.InvalidNode;
         if (!constraints.isValid()) return Error.InvalidNode;
 
@@ -147,6 +185,7 @@ pub const Engine = struct {
 
         const padding = node.modifier.padding;
         const content_constraints = constraints.deflate(padding);
+        const next_depth = depth + 1;
 
         var content_size: Size = .zero;
 
@@ -156,6 +195,30 @@ pub const Engine = struct {
             },
             .text => |text| {
                 content_size = text.measure();
+            },
+            .text_field => |field| {
+                const content = component.TextContent{ .text = field.state.text(), .style = field.style };
+                content_size = content.measure();
+            },
+            .scroll => |scroll| {
+                if (scroll.child) |child| {
+                    // The child is measured at its full height: it may be
+                    // taller than the viewport and scroll behind it.
+                    const child_constraints = Constraints{
+                        .min_width = 0,
+                        .max_width = content_constraints.max_width,
+                        .min_height = 0,
+                        .max_height = std.math.inf(f32),
+                    };
+                    const child_measured = try engine.measureNode(child, child_constraints, next_depth);
+                    measured.box_child = child_measured;
+                    // The viewport shrinks to the child when the child is
+                    // smaller; otherwise it fills the available height.
+                    content_size = .{
+                        .width = child_measured.size.width,
+                        .height = @min(child_measured.size.height, content_constraints.max_height),
+                    };
+                }
             },
             .button => |button| {
                 const label = component.TextContent{ .text = button.label };
@@ -168,7 +231,7 @@ pub const Engine = struct {
             },
             .box => |box| {
                 if (box.child) |child| {
-                    const child_measured = try engine.measureNode(child, content_constraints);
+                    const child_measured = try engine.measureNode(child, content_constraints, next_depth);
                     measured.box_child = child_measured;
                     content_size = child_measured.size;
                 }
@@ -189,7 +252,7 @@ pub const Engine = struct {
                         .min_height = 0,
                         .max_height = content_constraints.max_height,
                     };
-                    const child_measured = try engine.measureNode(child, child_constraints);
+                    const child_measured = try engine.measureNode(child, child_constraints, next_depth);
                     try siblings.append(arena, child_measured);
                     total_width += child_measured.size.width;
                     max_height = @max(max_height, child_measured.size.height);
@@ -214,7 +277,7 @@ pub const Engine = struct {
                         .min_height = 0,
                         .max_height = std.math.inf(f32),
                     };
-                    const child_measured = try engine.measureNode(child, child_constraints);
+                    const child_measured = try engine.measureNode(child, child_constraints, next_depth);
                     try siblings.append(arena, child_measured);
                     max_width = @max(max_width, child_measured.size.width);
                     total_height += child_measured.size.height;
@@ -246,19 +309,33 @@ pub const Engine = struct {
         return measured;
     }
 
-    fn placeNode(engine: *Engine, measured: *const Measured, rect: Rect) Error!void {
+    fn placeNode(engine: *Engine, measured: *const Measured, rect: Rect, clip: Rect, depth: u16) Error!void {
+        if (depth > MAX_DEPTH) return Error.TreeTooDeep;
         const node = measured.node;
         const content = rect.inset(node.modifier.padding);
 
-        try engine.items.append(engine.gpa, .{ .node = node, .rect = rect, .content = content });
+        try engine.items.append(engine.arenaAllocator(), .{ .node = node, .rect = rect, .content = content, .clip = clip, .depth = depth });
+        const next_depth = depth + 1;
+        // Children are visible through this node's content box on top of what
+        // this node itself could see.
+        const child_clip = clip.intersect(content);
 
         switch (node.kind) {
-            .spacer, .text, .button => {},
+            .spacer, .text, .button, .text_field => {},
             .box => |box| {
                 if (measured.box_child) |child| {
                     const x = content.x + box.alignment.offset(content.width, child.size.width);
                     const y = content.y + box.cross_alignment.offset(content.height, child.size.height);
-                    try engine.placeNode(child, Rect.init(x, y, child.size.width, child.size.height));
+                    try engine.placeNode(child, Rect.init(x, y, child.size.width, child.size.height), child_clip, next_depth);
+                }
+            },
+            .scroll => |scroll| {
+                if (measured.box_child) |child| {
+                    // Clamp the offset against this frame's geometry so a
+                    // shrunk content cannot leave the viewport past its end.
+                    _ = scroll.state.clampTo(child.size.height, content.height);
+                    const y = content.y - scroll.state.offset;
+                    try engine.placeNode(child, Rect.init(content.x, y, child.size.width, child.size.height), child_clip, next_depth);
                 }
             },
             .row => |row| {
@@ -273,13 +350,16 @@ pub const Engine = struct {
                 }
 
                 // Surplus space inside the content box is handed to the main-axis
-                // alignment, matching how Compose arranges children.
+                // alignment, matching how Compose arranges children. When the
+                // children exceed the content box, every alignment pins them to
+                // the leading edge (see `Alignment.offset`) and the overflow
+                // spills past the trailing edge, where the clip contains it.
                 var cursor = content.x + row.alignment.offset(content.width, total_width);
 
                 for (measured.children, 0..) |child, index| {
                     if (index > 0) cursor += row.spacing;
                     const y = content.y + row.cross_alignment.offset(content.height, child.size.height);
-                    try engine.placeNode(child, Rect.init(cursor, y, child.size.width, child.size.height));
+                    try engine.placeNode(child, Rect.init(cursor, y, child.size.width, child.size.height), child_clip, next_depth);
                     cursor += child.size.width;
                 }
             },
@@ -295,11 +375,13 @@ pub const Engine = struct {
                 }
 
                 var cursor = content.y + column.alignment.offset(content.height, total_height);
+                // Same overflow rule as rows: the leading edge wins and the
+                // overflow spills past the trailing edge.
 
                 for (measured.children, 0..) |child, index| {
                     if (index > 0) cursor += column.spacing;
                     const x = content.x + column.cross_alignment.offset(content.width, child.size.width);
-                    try engine.placeNode(child, Rect.init(x, cursor, child.size.width, child.size.height));
+                    try engine.placeNode(child, Rect.init(x, cursor, child.size.width, child.size.height), child_clip, next_depth);
                     cursor += child.size.height;
                 }
             },
@@ -551,6 +633,140 @@ test "button reserves space for its label plus inner padding" {
     try std.testing.expectEqual(label.measure().height + 8, model.size.height);
 }
 
+test "a text field measures like its text and honours an explicit size" {
+    var buffer: [8]u8 = undefined;
+    var field_state = component.TextFieldState.init(&buffer);
+    _ = field_state.insertCodepoint('a');
+    _ = field_state.insertCodepoint('b');
+
+    var storage: Node = undefined;
+    const field = component.TextField.node(&storage, component.Key.init(1), .{}, &field_state, .{ .size = 7 });
+
+    var engine = Engine.init(std.testing.allocator, .{});
+    defer engine.deinit();
+    const model = try engine.layout(field, Size.init(100, 100));
+
+    // Two cells at scale 1: 11 px wide, one natural line of 9 px tall.
+    try std.testing.expectEqual(@as(f32, 11), model.size.width);
+    try std.testing.expectEqual(@as(f32, 9), model.size.height);
+
+    var sized_storage: Node = undefined;
+    const sized = component.TextField.node(&sized_storage, component.Key.init(2), component.Modifier.none.withSize(40, 20), &field_state, .{ .size = 7 });
+    const sized_model = try engine.layout(sized, Size.init(100, 100));
+    try std.testing.expectEqual(@as(f32, 40), sized_model.size.width);
+    try std.testing.expectEqual(@as(f32, 20), sized_model.size.height);
+}
+
+test "a scroll viewport keeps the child at full height and clamps the offset" {
+    var child_storage: Node = undefined;
+    const child = component.Spacer.node(&child_storage, component.Key.init(1), Size.init(80, 200));
+    var scroll_state = component.ScrollState{};
+    var storage: Node = undefined;
+    const scroll = component.Scroll.node(&storage, component.Key.init(2), component.Modifier.none.withSize(100, 50), &scroll_state, child);
+
+    var engine = Engine.init(std.testing.allocator, .{});
+    defer engine.deinit();
+    const model = try engine.layout(scroll, Size.init(200, 200));
+
+    // The viewport is the explicit size; the child keeps its full height.
+    try std.testing.expectEqual(@as(f32, 50), model.size.height);
+    try std.testing.expectEqual(@as(f32, 200), model.find(child).?.rect.height);
+
+    // The offset moves the child up.
+    scroll_state.offset = 40;
+    const scrolled = try engine.layout(scroll, Size.init(200, 200));
+    try std.testing.expectEqual(@as(f32, -40), scrolled.find(child).?.rect.y);
+
+    // A silly offset is clamped to 150 = 200 - 50 for this geometry.
+    scroll_state.offset = 400;
+    const clamped = try engine.layout(scroll, Size.init(200, 200));
+    try std.testing.expectEqual(@as(f32, 150), scroll_state.offset);
+    try std.testing.expectEqual(@as(f32, -150), clamped.find(child).?.rect.y);
+}
+
+test "a scroll viewport shrinks to a child that fits" {
+    var child_storage: Node = undefined;
+    const child = component.Spacer.node(&child_storage, component.Key.init(1), Size.init(80, 30));
+    var scroll_state = component.ScrollState{};
+    var storage: Node = undefined;
+    const scroll = component.Scroll.node(&storage, component.Key.init(2), .{}, &scroll_state, child);
+
+    var engine = Engine.init(std.testing.allocator, .{});
+    defer engine.deinit();
+    const model = try engine.layout(scroll, Size.init(200, 200));
+
+    // No dead space below a child smaller than the available height.
+    try std.testing.expectEqual(@as(f32, 80), model.size.width);
+    try std.testing.expectEqual(@as(f32, 30), model.size.height);
+}
+
+test "children that exceed a row align to the leading edge and overflow" {
+    var a_storage: Node = undefined;
+    const a = component.Spacer.node(&a_storage, component.Key.init(1), Size.init(40, 10));
+    var b_storage: Node = undefined;
+    const b = component.Spacer.node(&b_storage, component.Key.init(2), Size.init(40, 10));
+    const children = [_]*const Node{ a, b };
+
+    var engine = Engine.init(std.testing.allocator, .{});
+    defer engine.deinit();
+
+    // 50 px of space, 80 px of children. Every alignment yields the same
+    // predictable result: pinned to the leading edge, overflowing the
+    // trailing edge at x=40..80.
+    inline for (.{ .start, .center, .end }) |alignment| {
+        var storage: Node = undefined;
+        const row = component.Row.node(&storage, component.Key.init(3), component.Modifier.none.withSize(50, 10), &children, 0, alignment, .start);
+        const model = try engine.layout(row, Size.init(200, 200));
+        try std.testing.expectEqual(@as(f32, 0), model.find(a).?.rect.x);
+        try std.testing.expectEqual(@as(f32, 40), model.find(b).?.rect.x);
+        try std.testing.expectEqual(@as(f32, 50), model.size.width);
+    }
+}
+
+test "children that exceed a column align to the top and overflow" {
+    var a_storage: Node = undefined;
+    const a = component.Spacer.node(&a_storage, component.Key.init(1), Size.init(10, 40));
+    var b_storage: Node = undefined;
+    const b = component.Spacer.node(&b_storage, component.Key.init(2), Size.init(10, 40));
+    const children = [_]*const Node{ a, b };
+
+    var engine = Engine.init(std.testing.allocator, .{});
+    defer engine.deinit();
+
+    inline for (.{ .start, .center, .end }) |alignment| {
+        var storage: Node = undefined;
+        const column = component.Column.node(&storage, component.Key.init(3), component.Modifier.none.withSize(10, 50), &children, 0, alignment, .start);
+        const model = try engine.layout(column, Size.init(200, 200));
+        try std.testing.expectEqual(@as(f32, 0), model.find(a).?.rect.y);
+        try std.testing.expectEqual(@as(f32, 40), model.find(b).?.rect.y);
+        try std.testing.expectEqual(@as(f32, 50), model.size.height);
+    }
+}
+
+test "a sizeless spacer reserves nothing" {
+    var storage: Node = undefined;
+    const spacer = component.Spacer.node(&storage, component.Key.none, null);
+
+    var engine = Engine.init(std.testing.allocator, .{});
+    defer engine.deinit();
+    const model = try engine.layout(spacer, Size.init(100, 100));
+
+    try std.testing.expectEqual(@as(f32, 0), model.size.width);
+    try std.testing.expectEqual(@as(f32, 0), model.size.height);
+}
+
+test "an invalid spacer size is rejected" {
+    var storage: Node = undefined;
+    var engine = Engine.init(std.testing.allocator, .{});
+    defer engine.deinit();
+
+    const negative = component.Spacer.node(&storage, component.Key.none, Size.init(-5, 10));
+    try std.testing.expectError(Error.InvalidNode, engine.layout(negative, Size.init(100, 100)));
+
+    const nan_size = component.Spacer.node(&storage, component.Key.none, Size.init(std.math.nan(f32), 1));
+    try std.testing.expectError(Error.InvalidNode, engine.layout(nan_size, Size.init(100, 100)));
+}
+
 test "invalid node is rejected instead of producing geometry" {
     var bad_storage: Node = undefined;
     const bad = component.Column.node(&bad_storage, component.Key.none, .{}, &.{}, -1, .start, .start);
@@ -630,4 +846,48 @@ test "cross axis alignment centres a short child" {
 
     const model = try engine.layout(row, Size.init(500, 500));
     try std.testing.expectEqual(@as(f32, 10), model.find(short).?.rect.y);
+}
+
+test "tree depth limit prevents stack overflow" {
+    // Build a deeply nested box chain: each box wraps the previous one.
+    // At depth 256 we should get TreeTooDeep.
+    var engine = Engine.init(std.testing.allocator, .{});
+    defer engine.deinit();
+
+    var root: *const Node = undefined;
+    var storages: [257]Node = undefined;
+
+    // Start with a leaf
+    const leaf = component.Spacer.node(&storages[0], component.Key.none, Size.init(10, 10));
+    root = leaf;
+
+    // Wrap in boxes up to MAX_DEPTH (255) - should succeed
+    var i: usize = 1;
+    while (i <= MAX_DEPTH) : (i += 1) {
+        const box_node = component.Box.node(
+            &storages[i],
+            component.Key.init(i),
+            component.Modifier.none,
+            root,
+            .start,
+            .start,
+        );
+        root = box_node;
+    }
+
+    // At MAX_DEPTH depth, layout should succeed
+    const model = try engine.layout(root, Size.init(100, 100));
+    const expected_items = @as(usize, @intCast(MAX_DEPTH)) + 1;
+    try std.testing.expectEqual(expected_items, model.items.len);
+
+    // One more level should fail
+    const too_deep_box = component.Box.node(
+        &storages[@as(usize, @intCast(MAX_DEPTH)) + 1],
+        component.Key.init(256),
+        component.Modifier.none,
+        root,
+        .start,
+        .start,
+    );
+    try std.testing.expectError(Error.TreeTooDeep, engine.layout(too_deep_box, Size.init(100, 100)));
 }

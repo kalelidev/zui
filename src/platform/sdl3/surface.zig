@@ -13,6 +13,7 @@
 const std = @import("std");
 const app_mod = @import("zui").app;
 const geometry = @import("zui").geometry;
+const render_mod = @import("zui").render.software;
 const sdl = @import("sdl3.zig");
 
 pub const Surface = struct {
@@ -119,9 +120,26 @@ pub const Surface = struct {
     ) app_mod.Surface.SurfaceError!void {
         if (pixels.len == 0) return app_mod.Surface.SurfaceError.PresentFailed;
 
+        // Validate in floating point *before* casting: `@intFromFloat` on a
+        // value outside the c_int range is UB in ReleaseFast and a panic in
+        // safe modes, and the limit check used to run after the cast.
+        if (!std.math.isFinite(frame_size.width) or !std.math.isFinite(frame_size.height)) {
+            return app_mod.Surface.SurfaceError.PresentFailed;
+        }
+        const max_f: f32 = @floatFromInt(render_mod.max_dimension);
+        if (frame_size.width > max_f or frame_size.height > max_f) {
+            return app_mod.Surface.SurfaceError.PresentFailed;
+        }
+
         const width: c_int = @intFromFloat(@round(frame_size.width));
         const height: c_int = @intFromFloat(@round(frame_size.height));
         if (width <= 0 or height <= 0) return app_mod.Surface.SurfaceError.PresentFailed;
+
+        const expected = @as(usize, @intCast(width)) * @as(usize, @intCast(height)) * 4;
+        if (expected > render_mod.max_bytes) {
+            return app_mod.Surface.SurfaceError.PresentFailed;
+        }
+        if (pixels.len < expected) return app_mod.Surface.SurfaceError.PresentFailed;
 
         // The texture is recreated when the window size changes; keeping the
         // check here means `resize` never has to be called by the runtime.

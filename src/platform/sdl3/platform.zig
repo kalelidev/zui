@@ -17,6 +17,11 @@ pub const Translation = event_loop_mod.Translation;
 pub const Error = error{
     /// SDL could not initialize its video subsystem.
     SdlInitFailed,
+    /// The installed SDL3 has a different major version than the committed
+    /// binding was generated against. The binding declares `extern` signatures
+    /// that the linker cannot type-check, so a mismatch would surface later as
+    /// a crash instead of a build error.
+    SdlVersionMismatch,
     OutOfMemory,
     WindowCreationFailed,
     RendererCreationFailed,
@@ -32,6 +37,25 @@ pub const Runtime = struct {
 
     /// Starts SDL's video subsystem and opens the window.
     pub fn init(title: [*c]const u8, width: c_int, height: c_int) Error!Runtime {
+        // `sdl3.zig` is generated and committed, so it keeps the signatures of
+        // whichever SDL3 release produced it. Check the runtime major version
+        // before touching anything: a mismatch would otherwise fail inside a
+        // call that the compiler has no way to verify.
+        const runtime_version = sdl.SDL_GetVersion();
+        if (sdl.SDL_VERSIONNUM_MAJOR(runtime_version) != sdl.SDL_MAJOR_VERSION) {
+            std.debug.print(
+                "zui: the SDL3 binding was generated for SDL {d}, but the loaded library reports " ++
+                    "{d}.{d}.{d}. Regenerate src/platform/sdl3/sdl3.zig; see docs/UPGRADING.md.\n",
+                .{
+                    sdl.SDL_MAJOR_VERSION,
+                    sdl.SDL_VERSIONNUM_MAJOR(runtime_version),
+                    sdl.SDL_VERSIONNUM_MINOR(runtime_version),
+                    sdl.SDL_VERSIONNUM_MICRO(runtime_version),
+                },
+            );
+            return error.SdlVersionMismatch;
+        }
+
         if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO)) return error.SdlInitFailed;
 
         // From here on every failure path must undo the SDL init.

@@ -8,20 +8,21 @@
 //! and the renderer both call `measure` and `scaleFor`, so a measured string
 //! always occupies exactly the pixels the renderer paints.
 //!
-//! Known limitation (MVP): only uppercase letters, digits and a small set of
-//! punctuation are defined. Lowercase letters are drawn as their uppercase
-//! forms, and characters outside the set are skipped while still advancing the
-//! cursor, so text never overlaps itself. Replacing this with a real scalable
-//! font is Future Phase A work (see `docs/ROADMAP.md`).
+//! Known limitation (MVP): only ASCII letters, digits and a small set of
+//! punctuation are defined. Characters outside the set are skipped while still
+//! advancing the cursor, so text never overlaps itself. Replacing this with a
+//! real scalable font is Future Phase A work (see `docs/ROADMAP.md`).
 //!
 //! Ownership: everything here is static data plus pure functions. Nothing
 //! allocates and nothing needs cleanup.
 
 const std = @import("std");
 const geometry = @import("geometry.zig");
+const color_mod = @import("color.zig");
 
 pub const Size = geometry.Size;
 pub const Point = geometry.Point;
+pub const Color = color_mod.Color;
 
 /// Size of one glyph cell, in font pixels before scaling.
 pub const glyph_width: u8 = 5;
@@ -130,6 +131,35 @@ const definitions = [_]Definition{
     .{ .codepoint = '{', .art = .{ "..##.", ".#...", ".#...", "#....", ".#...", ".#...", "..##." } },
     .{ .codepoint = '}', .art = .{ ".##..", "...#.", "...#.", "....#", "...#.", "...#.", ".##.." } },
     .{ .codepoint = '\\', .art = .{ "#....", ".#...", ".#...", "..#..", "...#.", "...#.", "....#" } },
+
+    // Lowercase letters. Each one is a distinct shape from its uppercase form
+    // so that mixed-case text is legible instead of reading as small caps.
+    .{ .codepoint = 'a', .art = .{ ".....", ".....", ".###.", "#...#", "#####", "#..##", ".###." } },
+    .{ .codepoint = 'b', .art = .{ "#....", "#....", "####.", "#...#", "#...#", "#...#", ".###." } },
+    .{ .codepoint = 'c', .art = .{ ".....", ".....", ".###.", "#...#", "#....", "#....", ".###." } },
+    .{ .codepoint = 'd', .art = .{ "....#", "....#", ".####", "#...#", "#...#", "#...#", ".####" } },
+    .{ .codepoint = 'e', .art = .{ ".....", ".....", ".###.", "#...#", "#####", "#....", ".###." } },
+    .{ .codepoint = 'f', .art = .{ ".....", ".###.", "#....", "#....", "####.", "#....", "#...." } },
+    .{ .codepoint = 'g', .art = .{ ".....", ".....", ".###.", "#...#", "#.#.#", "#...#", ".##.#" } },
+    .{ .codepoint = 'h', .art = .{ "#....", "#....", "#...#", "#...#", "#####", "#...#", "#...#" } },
+    .{ .codepoint = 'i', .art = .{ ".....", "..#..", ".....", "..#..", "..#..", "..#..", ".###." } },
+    .{ .codepoint = 'j', .art = .{ "....#", "....#", "....#", "....#", "..#..", "..#..", ".##.." } },
+    .{ .codepoint = 'k', .art = .{ "#....", "#....", "#.#..", "##...", "#.#..", "#..#.", "#...#" } },
+    .{ .codepoint = 'l', .art = .{ "..#..", "..#..", "..#..", "..#..", "..#..", "..#..", "..#.." } },
+    .{ .codepoint = 'm', .art = .{ ".....", ".....", "#.#.#", "##.##", "#...#", "#...#", "#...#" } },
+    .{ .codepoint = 'n', .art = .{ ".....", ".....", ".###.", "#...#", "#...#", "#...#", "#...#" } },
+    .{ .codepoint = 'o', .art = .{ ".....", ".....", ".###.", "#...#", "#...#", "#...#", ".###." } },
+    .{ .codepoint = 'p', .art = .{ ".....", ".....", ".###.", "#...#", "#####", "#....", "#...." } },
+    .{ .codepoint = 'q', .art = .{ ".....", ".....", ".###.", "#...#", "#.#.#", "#...#", "....#" } },
+    .{ .codepoint = 'r', .art = .{ ".....", ".....", ".###.", "#...#", "#....", "#....", "#...." } },
+    .{ .codepoint = 's', .art = .{ ".....", ".....", ".####", "#....", ".###.", "....#", "####." } },
+    .{ .codepoint = 't', .art = .{ ".....", "..#..", "..#..", "#####", "..#..", "..#..", ".###." } },
+    .{ .codepoint = 'u', .art = .{ ".....", ".....", ".....", "#...#", "#...#", "#...#", ".###." } },
+    .{ .codepoint = 'v', .art = .{ ".....", ".....", ".....", "#...#", "#...#", ".#.#.", "..#.." } },
+    .{ .codepoint = 'w', .art = .{ ".....", ".....", ".....", "#...#", "#.#.#", "##.##", "#...#" } },
+    .{ .codepoint = 'x', .art = .{ ".....", ".....", ".....", "#...#", ".#.#.", "..#..", ".#.#." } },
+    .{ .codepoint = 'y', .art = .{ ".....", ".....", ".....", "#...#", ".#.#.", "..#..", "..#.." } },
+    .{ .codepoint = 'z', .art = .{ ".....", ".....", "#####", "....#", "...#.", "..#..", ".#..." } },
 };
 
 /// Parses one art row into a column bitmask. Available at comptime only.
@@ -164,14 +194,36 @@ const table: [128]?Glyph = blk: {
     break :blk result;
 };
 
+/// Visible stand-in for U+FFFD, so undecodable input shows as a hollow box
+/// instead of silently leaving a blank cell.
+const replacement_glyph: Glyph = parseArt(.{
+    "#####",
+    "#...#",
+    "#...#",
+    "#...#",
+    "#...#",
+    "#...#",
+    "#####",
+});
+
+/// Ellipsis (U+2026) — three dots centered vertically. Drawn by the renderer
+/// in place of the tail of a line that overflows its box.
+pub const ellipsis_glyph: Glyph = parseArt(.{
+    ".....",
+    ".....",
+    ".....",
+    "..#..",
+    ".....",
+    "..#..",
+    "..#..",
+});
+
 /// Glyph for a codepoint, or null when the font has no shape for it.
-/// Lowercase ASCII is folded to uppercase so ordinary labels still render.
 pub fn glyphFor(codepoint: u21) ?Glyph {
+    if (codepoint == replacement) return replacement_glyph;
+    if (codepoint == 0x2026) return ellipsis_glyph;
     if (codepoint > 127) return null;
     if (table[codepoint]) |glyph| return glyph;
-    if (codepoint >= 'a' and codepoint <= 'z') {
-        return table[std.ascii.toUpper(@intCast(codepoint))];
-    }
     return null;
 }
 
@@ -184,6 +236,20 @@ pub fn scaleFor(font_size: f32) u8 {
     return @intFromFloat(clamped);
 }
 
+/// Vertical distance between baselines for a caller-supplied style value.
+///
+/// `wanted` is what the style asks for. It applies when it is finite and leaves
+/// at least the glyph rows of consecutive lines apart; anything else — zero,
+/// negative, not finite, or tighter than the glyphs — falls back to the font's
+/// natural spacing so lines can never overlap.
+pub fn lineAdvance(font_size: f32, wanted: f32) f32 {
+    const scale = scaleFor(font_size);
+    const natural: f32 = @floatFromInt(@as(u32, line_height) * scale);
+    const glyph_line: f32 = @floatFromInt(@as(u32, glyph_height) * scale);
+    if (!std.math.isFinite(wanted) or wanted < glyph_line) return natural;
+    return wanted;
+}
+
 /// Metrics of a piece of text at a given logical font size.
 pub const Metrics = struct {
     size: Size,
@@ -191,6 +257,73 @@ pub const Metrics = struct {
     /// Number of visible lines, at least one.
     lines: usize,
 };
+
+/// Safe UTF-8 decoder shared by every consumer of text.
+///
+/// Bytes that do not form a valid codepoint — truncated at the end of the
+/// slice, a stray continuation byte, an overlong encoding or a surrogate —
+/// become U+FFFD, which occupies one cell and always advances the cursor.
+/// Measurement and painting therefore agree cell by cell, and no path can
+/// read past the slice regardless of the optimization mode.
+pub const CodepointIterator = struct {
+    bytes: []const u8,
+    index: usize = 0,
+
+    pub fn next(it: *CodepointIterator) ?u21 {
+        if (it.index >= it.bytes.len) return null;
+        const b0 = it.bytes[it.index];
+        if (b0 < 0x80) {
+            it.index += 1;
+            return @intCast(b0);
+        }
+
+        // A leading byte 0x80..0xC1 is either a stray continuation or an
+        // overlong encoding, and 0xF5..0xFF would decode above U+10FFFF.
+        // Both are invalid: advance one byte and emit the replacement.
+        var len: usize = 0;
+        var min: u21 = 0;
+        if (b0 >= 0xC2 and b0 <= 0xDF) {
+            len = 2;
+            min = 0x80;
+        } else if (b0 >= 0xE0 and b0 <= 0xEF) {
+            len = 3;
+            min = 0x800;
+        } else if (b0 >= 0xF0 and b0 <= 0xF4) {
+            len = 4;
+            min = 0x10000;
+        } else {
+            it.index += 1;
+            return replacement;
+        }
+
+        var cp: u21 = @intCast(b0 & (@as(u8, 0xFF) >> @intCast(len + 1)));
+        var used: usize = 1;
+        while (used < len) : (used += 1) {
+            const pos = it.index + used;
+            if (pos >= it.bytes.len or it.bytes[pos] & 0xC0 != 0x80) {
+                // Truncated or broken sequence: consume only the bytes already
+                // seen so the next valid byte still starts on its own cell.
+                it.index += used;
+                return replacement;
+            }
+            cp = (cp << 6) | @as(u21, it.bytes[pos] & 0x3F);
+        }
+
+        it.index += len;
+        if (cp < min or cp > 0x10FFFF or (cp >= 0xD800 and cp <= 0xDFFF)) {
+            return replacement;
+        }
+        return cp;
+    }
+};
+
+/// Replacement character used for every invalid byte sequence.
+pub const replacement: u21 = 0xFFFD;
+
+/// Iterate `content` as validated codepoints, advancing one cell per result.
+pub fn codepoints(content: []const u8) CodepointIterator {
+    return .{ .bytes = content };
+}
 
 /// Measures `content`, honouring `\n` as a hard line break. Width is the widest
 /// line; height covers every line.
@@ -202,8 +335,8 @@ pub fn measure(content: []const u8, font_size: f32) Metrics {
     var columns: usize = 0;
     var lines: usize = 1;
 
-    var iterator = std.unicode.Utf8View.initUnchecked(content).iterator();
-    while (iterator.nextCodepoint()) |codepoint| {
+    var iterator = codepoints(content);
+    while (iterator.next()) |codepoint| {
         if (codepoint == '\n') {
             max_columns = @max(max_columns, columns);
             columns = 0;
@@ -268,15 +401,43 @@ test "glyph art has glyph_height rows of glyph_width columns" {
     }
 }
 
-test "lowercase folds to uppercase" {
+test "lowercase has distinct shapes from uppercase" {
     const lower = glyphFor('a').?;
     const upper = glyphFor('A').?;
-    try std.testing.expectEqual(upper.rows, lower.rows);
+    // Both exist and both paint pixels, but they are different shapes.
+    try std.testing.expect(!lower.isEmpty());
+    try std.testing.expect(!upper.isEmpty());
+    try std.testing.expect(!std.mem.eql(u8, &upper.rows, &lower.rows));
 }
 
 test "unknown codepoints have no glyph" {
     try std.testing.expect(glyphFor(0x2603) == null); // snowman
     try std.testing.expect(glyphFor(200) == null);
+}
+
+test "the replacement character has a visible glyph" {
+    // Undecodable bytes must not vanish: keep the box so the defect is
+    // visible while debugging, and so measurement still matches painting.
+    const box = glyphFor(replacement).?;
+    try std.testing.expect(!box.isEmpty());
+    try std.testing.expect(box.pixel(0, 0));
+    try std.testing.expect(box.pixel(glyph_width - 1, glyph_height - 1));
+    // A readable hole in the middle distinguishes it from a solid block.
+    try std.testing.expect(!box.pixel(2, 3));
+}
+
+test "ellipsis glyph (U+2026) has three dots" {
+    const ellipsis = glyphFor(0x2026).?;
+    try std.testing.expect(!ellipsis.isEmpty());
+    // Three dots at positions (2,3), (2,5), (2,6) in the 5x7 grid
+    try std.testing.expect(ellipsis.pixel(2, 3));
+    try std.testing.expect(ellipsis.pixel(2, 5));
+    try std.testing.expect(ellipsis.pixel(2, 6));
+    // No other pixels in the middle column
+    try std.testing.expect(!ellipsis.pixel(2, 0));
+    try std.testing.expect(!ellipsis.pixel(2, 1));
+    try std.testing.expect(!ellipsis.pixel(2, 2));
+    try std.testing.expect(!ellipsis.pixel(2, 4));
 }
 
 test "glyph pixel accessor is bounds-safe" {
@@ -293,6 +454,16 @@ test "scaleFor grows with the font size and stays integral" {
     try std.testing.expectEqual(@as(u8, 1), scaleFor(0));
     try std.testing.expectEqual(@as(u8, 1), scaleFor(-5));
     try std.testing.expectEqual(@as(u8, 1), scaleFor(std.math.nan(f32)));
+}
+
+test "lineAdvance honours the style value and falls back to natural spacing" {
+    // At size 7 the scale is 1: the natural line is 9 px and glyph rows span 7.
+    try std.testing.expectEqual(@as(f32, 20), lineAdvance(7, 20));
+    try std.testing.expectEqual(@as(f32, 7), lineAdvance(7, 7)); // exactly glyph height: no overlap
+    try std.testing.expectEqual(@as(f32, 9), lineAdvance(7, 6)); // tighter than the glyph rows
+    try std.testing.expectEqual(@as(f32, 9), lineAdvance(7, 0));
+    try std.testing.expectEqual(@as(f32, 9), lineAdvance(7, -5));
+    try std.testing.expectEqual(@as(f32, 9), lineAdvance(7, std.math.nan(f32)));
 }
 
 test "measure counts characters and applies the trailing-gap rule" {
@@ -340,4 +511,116 @@ test "measureSize matches measure" {
 test "metrics agree with the constants they advertise" {
     try std.testing.expect(advance > glyph_width);
     try std.testing.expect(line_height > glyph_height);
+}
+
+/// Decodes `input` and asserts the exact codepoints that come out.
+fn expectDecoded(input: []const u8, expected: []const u21) !void {
+    var it = codepoints(input);
+    for (expected) |cp| {
+        const actual = it.next() orelse return error.TooFewCodepoints;
+        try std.testing.expectEqual(cp, actual);
+    }
+    try std.testing.expect(it.next() == null);
+}
+
+test "decoder rejects invalid input without inventing characters" {
+    const r = replacement;
+
+    try expectDecoded("\xff", &.{r});
+    // A stray continuation must never turn into U+000A or U+0000.
+    try expectDecoded("\x8a", &.{r});
+    try expectDecoded("\x80", &.{r});
+    // Overlong forms: a lone 0xC0 leader plus a bare 0x8A is two bad bytes.
+    try expectDecoded("\xc0\x8a", &.{ r, r });
+    try expectDecoded("\xe0\x80\x80", &.{r});
+    // UTF-16 surrogate halves cannot be encoded in UTF-8.
+    try expectDecoded("\xed\xa0\x80", &.{r});
+    // Above U+10FFFF.
+    try expectDecoded("\xf4\x90\x80\x80", &.{r});
+    // A broken sequence must not swallow the valid byte that follows.
+    try expectDecoded("\xe2A", &.{ r, 'A' });
+    // Truncated at the end of the slice.
+    try expectDecoded("\xe2\x82", &.{r});
+    try expectDecoded("\xf0\x9f\x98", &.{r});
+    // Valid multibyte text still decodes, including outside the font.
+    try expectDecoded("\u{F1}\u{20AC}", &.{ 0xF1, 0x20AC });
+    try expectDecoded("A\u{F1}z", &.{ 'A', 0xF1, 'z' });
+}
+
+test "invalid bytes never produce a line break" {
+    // The only way to get U+000A out of the decoder is a literal 0x0A byte.
+    const inputs = [_][]const u8{ "\x8a", "\x80", "\xc0\x8a", "\xe0\x80\x8a", "\xf0\x80\x80\x8a" };
+    for (inputs) |input| {
+        var it = codepoints(input);
+        while (it.next()) |cp| {
+            try std.testing.expect(cp != '\n');
+        }
+    }
+}
+
+test "decoder agrees with the standard library on valid UTF-8" {
+    var rng = std.Random.DefaultPrng.init(0x5EED);
+    const random = rng.random();
+
+    var buffer: [128]u8 = undefined;
+    for (0..2000) |_| {
+        const len = random.intRangeAtMost(usize, 0, buffer.len);
+        for (0..len) |j| buffer[j] = random.intRangeAtMost(u8, 0x20, 0x7E);
+        const content = buffer[0..len];
+
+        const view = std.unicode.Utf8View.init(content) catch unreachable;
+        var it_view = view.iterator();
+        var actual = codepoints(content);
+        while (it_view.nextCodepoint()) |cp| {
+            try std.testing.expectEqual(@as(u21, cp), actual.next().?);
+        }
+        try std.testing.expect(actual.next() == null);
+    }
+}
+
+test "fuzz: decoder never emits a surrogate or an out-of-range value" {
+    var rng = std.Random.DefaultPrng.init(0xC0FFEE);
+    const random = rng.random();
+
+    var buffer: [256]u8 = undefined;
+    for (0..20_000) |_| {
+        const len = random.intRangeAtMost(usize, 0, buffer.len);
+        for (0..len) |j| buffer[j] = random.int(u8);
+        const content = buffer[0..len];
+
+        var line_breaks: usize = 0;
+        for (content) |byte| {
+            if (byte == '\n') line_breaks += 1;
+        }
+
+        var decoded_breaks: usize = 0;
+        var cells: usize = 0;
+        var it = codepoints(content);
+        while (it.next()) |cp| {
+            cells += 1;
+            if (cp == '\n') {
+                decoded_breaks += 1;
+                continue;
+            }
+            try std.testing.expect(cp <= 0x10FFFF);
+            try std.testing.expect(cp < 0xD800 or cp > 0xDFFF);
+        }
+
+        // Invalid bytes collapse into U+FFFD, so there can never be more cells
+        // than bytes, and every literal newline survives exactly once.
+        try std.testing.expect(cells <= len);
+        try std.testing.expectEqual(line_breaks, decoded_breaks);
+    }
+}
+
+test "measure handles invalid UTF-8 without panic" {
+    // Single invalid byte
+    const m1 = measure("\xff", 7);
+    try std.testing.expectEqual(@as(f32, @floatFromInt(glyph_width)), m1.size.width);
+    // Truncated multibyte sequence
+    const m2 = measure("\xe2\x82", 7);
+    try std.testing.expectEqual(@as(f32, @floatFromInt(glyph_width)), m2.size.width);
+    // Mix of valid and invalid
+    const m3 = measure("A\xffB", 7);
+    try std.testing.expectEqual(@as(f32, @floatFromInt(2 * advance + glyph_width)), m3.size.width);
 }

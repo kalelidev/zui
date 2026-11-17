@@ -12,11 +12,12 @@
 const std = @import("std");
 const app_mod = @import("zui").app;
 const geometry = @import("zui").geometry;
+const render_mod = @import("zui").render.software;
 
 const xcb = @import("xcb.zig");
 const xcb_shm = @import("xcb-shm.zig");
 
-/// System V shared memory. `std.c` does not declare these in Zig 0.17.0, so the
+/// System V shared memory. `std.c` does not declare these in Zig 0.17.x, so the
 /// prototypes are spelled out here; they are stable POSIX/System V ABI and come
 /// straight from `<sys/shm.h>`.
 extern "c" fn shmget(key: c_int, size: usize, shmflg: c_int) c_int;
@@ -334,13 +335,19 @@ pub const Surface = struct {
         if (supported == 0) return;
 
         surface.shm_available = true;
-        surface.ensureShm(std.math.maxInt(u16) / 4, surface.height) catch {
+        surface.ensureShm(4096, surface.height) catch {
             surface.shm_available = false;
         };
     }
 
     fn ensureShm(surface: *Surface, width: u16, height: u16) Error!void {
+        // Enforce the same limits as the software renderer.
+        if (width > render_mod.max_dimension or height > render_mod.max_dimension) {
+            return error.ShmUnavailable;
+        }
         const bytes = @as(usize, width) * @as(usize, height) * 4;
+        if (bytes > render_mod.max_bytes) return error.ShmUnavailable;
+
         if (surface.shm) |shm| {
             if (shm.bytes >= bytes) return;
         }
@@ -350,10 +357,29 @@ pub const Surface = struct {
         if (segment_id < 0) return error.ShmUnavailable;
         errdefer _ = shmctl(segment_id, IPC_RMID, null);
 
-        const addr = shmat(segment_id, null, 0) orelse return error.ShmUnavailable;
+        // `shmat` returns MAP_FAILED = (void*)-1 on error, not NULL. The C
+        // signature advertises `?*anyopaque`, so a failure arrives as a
+        // non-null pointer and the `orelse` branch never runs. Comparing
+        // against maxInt(usize) catches the real failure mode; the segment
+        // is released on that path so it cannot survive a crash.
+        const addr = shmat(segment_id, null, 0);
+        if (@intFromPtr(addr) == std.math.maxInt(usize)) {
+            _ = shmctl(segment_id, IPC_RMID, null);
+            return error.ShmUnavailable;
+        }
 
         const seg = xcb.xcb_generate_id(surface.connection);
-        _ = xcb_shm.xcb_shm_attach(shmConnection(surface.connection), seg, @intCast(segment_id), 0);
+        // Use _checked variant and wait for server confirmation before
+        // dropping the segment. If the server rejects the attach, we fall
+        // back to the non-SHM path without leaking the segment.
+        const cookie = xcb_shm.xcb_shm_attach_checked(shmConnection(surface.connection), seg, @intCast(segment_id), 0);
+        const err = xcb_shm.xcb_request_check(shmConnection(surface.connection), cookie);
+        if (err) |e| {
+            std.c.free(@ptrCast(e));
+            _ = shmdt(@ptrCast(addr));
+            _ = shmctl(segment_id, IPC_RMID, null);
+            return error.ShmUnavailable;
+        }
 
         surface.shm = .{
             .segment_id = segment_id,
@@ -361,6 +387,9 @@ pub const Surface = struct {
             .bytes = bytes,
             .seg = seg,
         };
+        // The server accepted the attach; now safe to mark the segment for
+        // automatic removal on process exit.
+        _ = shmctl(segment_id, IPC_RMID, null);
     }
 
     fn disableShm(surface: *Surface) void {
@@ -404,6 +433,113 @@ pub const Surface = struct {
         };
     }
 
+    /// Sends one frame through a plain `xcb_put_image` upload. Used both as the
+    /// non-SHM path and as the fallback when the SHM segment cannot be created
+    /// (e.g. a remote display via `ssh -X` rejects the `xcb_shm` attach). Doing
+    /// the fallback in the same frame avoids dropping a frame while the surface
+    /// recovers.
+    ///
+    /// If the payload exceeds the server's maximum request length (from
+    /// `xcb_get_maximum_request_length`), the image is split into horizontal
+    /// strips and uploaded with multiple requests. Each request is flushed to
+    /// keep the protocol stream moving and avoid buffering too much client-side.
+    fn presentViaPutImage(
+        surface: *Surface,
+        pixels: []const u8,
+        expected: usize,
+    ) app_mod.Surface.SurfaceError!void {
+        var scratch: ?[]u8 = null;
+        defer if (scratch) |buffer| std.heap.c_allocator.free(buffer);
+
+        var payload: []const u8 = pixels[0..expected];
+        if (!surface.native_rgba) {
+            const buffer = std.heap.c_allocator.alloc(u8, expected) catch
+                return app_mod.Surface.SurfaceError.PresentFailed;
+            Surface.repackRgba(surface.channel_offsets, pixels[0..expected], buffer);
+            scratch = buffer;
+            payload = buffer;
+        }
+
+        // Get maximum request length in 4-byte units from the X server.
+        // Each request carries at most (max_req * 4) bytes of image data.
+        const max_req_len = xcb.xcb_get_maximum_request_length(surface.connection);
+        const max_payload_bytes = @as(usize, max_req_len) * 4;
+
+        // Each row is width * 4 bytes (RGBA).
+        const row_stride = @as(usize, surface.width) * 4;
+
+        if (payload.len <= max_payload_bytes) {
+            // Small enough for a single request.
+            _ = xcb.xcb_put_image(
+                surface.connection,
+                2, // format: ZPixmap
+                surface.window,
+                surface.gc,
+                surface.width,
+                surface.height,
+                0, // dst_x
+                0, // dst_y
+                0, // left_pad
+                surface.depth,
+                @intCast(payload.len),
+                payload.ptr,
+            );
+            return;
+        }
+
+        // Payload too large: split into horizontal strips.
+        // Each strip covers some number of full rows.
+        const rows_per_strip = max_payload_bytes / row_stride;
+        if (rows_per_strip == 0) {
+            // A single row exceeds the max request (unlikely at normal sizes).
+            // Fall back to a single oversized request and let the server reject it.
+            _ = xcb.xcb_put_image(
+                surface.connection,
+                2, // format: ZPixmap
+                surface.window,
+                surface.gc,
+                surface.width,
+                surface.height,
+                0, // dst_x
+                0, // dst_y
+                0, // left_pad
+                surface.depth,
+                @intCast(payload.len),
+                payload.ptr,
+            );
+            return;
+        }
+
+        var y: i16 = 0;
+        var offset: usize = 0;
+        while (y < @as(i16, @intCast(surface.height))) : (y += @intCast(rows_per_strip)) {
+            const remaining_rows = surface.height - @as(u16, @intCast(y));
+            const this_rows = if (remaining_rows > rows_per_strip) rows_per_strip else remaining_rows;
+            const strip_height = @as(u16, @intCast(this_rows));
+            const strip_bytes = this_rows * row_stride;
+            const strip_payload = payload[offset .. offset + strip_bytes];
+
+            _ = xcb.xcb_put_image(
+                surface.connection,
+                2, // format: ZPixmap
+                surface.window,
+                surface.gc,
+                surface.width,
+                strip_height,
+                0, // dst_x
+                y, // dst_y
+                0, // left_pad
+                surface.depth,
+                @intCast(strip_payload.len),
+                strip_payload.ptr,
+            );
+
+            offset += strip_bytes;
+            // Flush each strip so the socket doesn't accumulate unbounded data.
+            _ = xcb.xcb_flush(surface.connection);
+        }
+    }
+
     /// Uploads one RGBA frame and flushes it to the server.
     pub fn present(
         surface: *Surface,
@@ -415,14 +551,30 @@ pub const Surface = struct {
         const expected = @as(usize, width) * @as(usize, height) * 4;
         if (pixels.len < expected) return app_mod.Surface.SurfaceError.PresentFailed;
 
+        // Enforce the same limits as the software renderer and SDL3. Without
+        // this a 65535x1024 frame would slip through to ensureShm, which then
+        // fails silently and the surface drops to the slow path.
+        if (width > render_mod.max_dimension or height > render_mod.max_dimension) {
+            return app_mod.Surface.SurfaceError.PresentFailed;
+        }
+        if (expected > render_mod.max_bytes) {
+            return app_mod.Surface.SurfaceError.PresentFailed;
+        }
+
         if (width != surface.width or height != surface.height) {
             surface.width = width;
             surface.height = height;
         }
 
         if (surface.shm) |shm| {
-            surface.ensureShm(width, height) catch return app_mod.Surface.SurfaceError.PresentFailed;
-            const target = surface.shm orelse return app_mod.Surface.SurfaceError.PresentFailed;
+            surface.ensureShm(width, height) catch {
+                // Server rejected the attach (e.g. remote display via ssh -X).
+                // Fall back to the non-SHM path in this same frame instead of
+                // dropping the frame and waiting for the next one.
+                return try presentViaPutImage(surface, pixels, expected);
+            };
+            const target = surface.shm orelse
+                return try presentViaPutImage(surface, pixels, expected);
             _ = shm;
 
             // Depth 24 with an RGBA layout: the server ignores the alpha byte,
@@ -454,35 +606,7 @@ pub const Surface = struct {
                 0,
             );
         } else {
-            // The non-SHM path needs a buffer in server byte order too. It uses
-            // the caller's pixels directly when the visual happens to match, and
-            // a scratch buffer repacked from the layout arena otherwise.
-            var scratch: ?[]u8 = null;
-            defer if (scratch) |buffer| std.heap.c_allocator.free(buffer);
-
-            var payload: []const u8 = pixels[0..expected];
-            if (!surface.native_rgba) {
-                const buffer = std.heap.c_allocator.alloc(u8, expected) catch
-                    return app_mod.Surface.SurfaceError.PresentFailed;
-                Surface.repackRgba(surface.channel_offsets, pixels[0..expected], buffer);
-                scratch = buffer;
-                payload = buffer;
-            }
-
-            _ = xcb.xcb_put_image(
-                surface.connection,
-                2, // format: ZPixmap
-                surface.window,
-                surface.gc,
-                width,
-                height,
-                0, // dst_x
-                0, // dst_y
-                0, // left_pad
-                surface.depth,
-                @intCast(expected),
-                payload.ptr,
-            );
+            try presentViaPutImage(surface, pixels, expected);
         }
 
         _ = xcb.xcb_flush(surface.connection);

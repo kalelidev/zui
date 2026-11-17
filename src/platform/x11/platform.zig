@@ -80,6 +80,9 @@ pub const Runtime = struct {
         while (xcb.xcb_poll_for_event(runtime.surface.connection)) |native| {
             if (runtime.handleNative(native)) |event| return event;
         }
+        // The window manager may have resized the window while we were idle;
+        // re-read the size so the next frame lays out at the right dimensions.
+        runtime.surface.syncSize();
         return null;
     }
 

@@ -16,6 +16,8 @@ const EdgeInsets = zui.EdgeInsets;
 const Size = zui.Size;
 const Point = zui.Point;
 const Key = zui.Key;
+const DispatchState = zui.DispatchState;
+const DispatchOutcome = zui.DispatchOutcome;
 
 const window_width: c_int = 640;
 const window_height: c_int = 420;
@@ -24,6 +26,8 @@ const window_height: c_int = 420;
 const State = struct {
     clicks: usize,
     btn_key: Key,
+    /// Interaction state managed by event dispatch.
+    dispatch_state: DispatchState = .empty,
 };
 
 /// Every node the tree points at. The layout engine borrows these pointers, so
@@ -85,6 +89,12 @@ const Interface = struct {
     }
 };
 
+/// Counter-specific click handler that increments the counter.
+fn onClick(context: ?*anyopaque) void {
+    const state: *State = @ptrCast(@alignCast(context.?));
+    state.clicks += 1;
+}
+
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
 
@@ -108,17 +118,33 @@ pub fn main(init: std.process.Init) !void {
     runtime.attach(&app);
 
     // Persistent state across frames stored in the gpa arena.
-    var state: State = .{ .clicks = 0, .btn_key = Key.init(42) };
+    var state: State = .{ .clicks = 0, .btn_key = Key.init(42), .dispatch_state = .empty };
     // Owns every node the tree borrows. Declared here so the pointers stay
     // valid for the whole frame; building the tree in a helper that returns by
     // value would leave every child pointer dangling.
     var ui: Interface = .{};
     var dirty = true;
 
+    // Store the last model for event dispatch across frames
+    var model: zui.LayoutModel = undefined;
+    var has_model = false;
+
     while (runtime.running()) {
         // Drain queued events, then block waiting for the next one.
         while (runtime.pollEvent()) |event| {
-            handleEvent(&runtime, event, &state, &dirty);
+            // For dispatch we need a current model; if we don't have one yet, just handle close/resize
+            if (has_model) {
+                const outcome = zui.events.dispatch(&state.dispatch_state, model, event);
+                if (outcome.needs_redraw) dirty = true;
+                if (outcome.should_close) runtime.should_close = true;
+            } else {
+                // Fallback for events before first render
+                if (event == .resized) {
+                    dirty = true;
+                } else if (event == .close_requested) {
+                    runtime.should_close = true;
+                }
+            }
         }
 
         if (dirty) {
@@ -126,8 +152,10 @@ pub fn main(init: std.process.Init) !void {
             const size_value = runtime.size();
             if (size_value.isValid() and size_value.width >= 1 and size_value.height >= 1) {
                 const root = ui.build(&state, size_value);
+                app.interaction = state.dispatch_state.interaction();
+                model = try app.renderFrame(root);
+                has_model = true;
 
-                _ = try app.renderFrame(root);
                 try app.present();
             }
         }
@@ -135,35 +163,21 @@ pub fn main(init: std.process.Init) !void {
         // Wait for the next event instead of spinning; idle CPU = 0.
         if (runtime.running() and !dirty) {
             if (runtime.waitEvent()) |event| {
-                handleEvent(&runtime, event, &state, &dirty);
+                // For dispatch we need a current model
+                if (has_model) {
+                    const outcome = zui.events.dispatch(&state.dispatch_state, model, event);
+                    if (outcome.needs_redraw) dirty = true;
+                    if (outcome.should_close) runtime.should_close = true;
+                } else {
+                    if (event == .resized) {
+                        dirty = true;
+                    } else if (event == .close_requested) {
+                        runtime.should_close = true;
+                    }
+                }
             }
         }
     }
 
     std.debug.print("counter closed after {d} clicks\n", .{state.clicks});
-}
-
-/// Handle one event from the platform runtime.
-fn handleEvent(
-    runtime: *platform.x11.Runtime,
-    event: zui.Event,
-    state: *State,
-    dirty: *bool,
-) void {
-    // Use if-else chain to avoid Zig switch syntax issues
-    if (event == .pointer_moved) {
-        // ignore
-    } else if (event == .pointer_down) {
-        // ignore
-    } else if (event == .pointer_up) {
-        // click happens on pointer up; increment counter
-        state.clicks += 1;
-        dirty.* = true;
-    } else if (event == .resized) {
-        // ignore
-    } else if (event == .close_requested) {
-        runtime.should_close = true;
-    } else {
-        // key_down, key_up, focus_changed - ignore
-    }
 }

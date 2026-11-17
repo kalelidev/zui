@@ -13,7 +13,12 @@ pub const color = @import("color.zig");
 pub const component = @import("component.zig");
 pub const app = @import("app.zig");
 pub const events = @import("events.zig");
+/// Internal module path: the layout engine is exposed through the typed
+/// re-exports below (`LayoutEngine`, `LayoutModel`, ...). Direct module access
+/// is kept for convenience but is not a compatibility commitment.
 pub const layout = @import("layout.zig");
+/// Internal module path: the paint helper is exposed as `paint`. Direct module
+/// access is kept for convenience but is not a compatibility commitment.
 pub const paint_mod = @import("paint.zig");
 pub const text = @import("text.zig");
 pub const render = struct {
@@ -37,9 +42,14 @@ pub const Modifier = component.Modifier;
 pub const Node = component.Node;
 pub const NodeKind = component.NodeKind;
 pub const TextContent = component.TextContent;
+pub const TextFieldContent = component.TextFieldContent;
+pub const TextFieldState = component.TextFieldState;
 pub const Spacer = component.Spacer;
 pub const Text = component.Text;
 pub const Button = component.Button;
+pub const TextField = component.TextField;
+pub const ScrollState = component.ScrollState;
+pub const Scroll = component.Scroll;
 pub const Box = component.Box;
 pub const Row = component.Row;
 pub const Column = component.Column;
@@ -64,6 +74,8 @@ pub const MouseButton = events.MouseButton;
 pub const Modifiers = events.Modifiers;
 pub const DispatchState = events.State;
 pub const DispatchOutcome = events.Outcome;
+/// Hover/press summary for rendering feedback (`dispatch_state.interaction()`).
+pub const Interaction = events.Interaction;
 
 /// Version of the public API, independent from the package version. It is bumped
 /// when an existing declaration changes in a way that can break consumers.

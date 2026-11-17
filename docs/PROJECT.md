@@ -181,3 +181,19 @@ Future features must be prioritized according to demonstrated demand, implementa
 - Introducing unnecessary architectural layers, custom compilers, or code-generation systems.
 - Optimizing for benchmark scores at the expense of usability, accessibility, or maintainability.
 - Promising performance advantages over Capy, Ziex, or other frameworks without reproducible comparative benchmarks.
+
+## Release Criteria
+
+### Phases 1-3 (Completion Criteria)
+
+The initial public release is considered ready when Phases 1-3 meet their acceptance criteria:
+
+1. **Phase 1: Native UI Foundation** — All core UI primitives (Text, Button, Row, Column, Box, Spacer) implemented and passing all tests.
+2. **Phase 2: Input & Interaction** — TextField with cursor, keyboard focus, scrolling, and basic text editing working correctly.
+3. **Phase 3: Hot Reload** — Stable application-module interface for code Hot Reload with state preservation demonstrated in an example.
+
+### Phase 4: Hot Reload and Development Experience
+
+Phase 4 may remain experimental. The framework will provide a documented prototype and example demonstrating Hot Reload capabilities, but full production-grade Hot Reload with complete state preservation across all change types is not guaranteed for the initial release.
+
+See `docs/ROADMAP.md` Phase 4 for detailed milestones.

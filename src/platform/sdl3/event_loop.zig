@@ -66,6 +66,19 @@ pub fn translate(event: *const sdl.SDL_Event) Translation {
             .modifiers = .none,
         } } },
 
+        sdl.SDL_EVENT_MOUSE_WHEEL => blk: {
+            // SDL reports wheel y positive away from the user (scroll up);
+            // the framework's delta_y is positive towards the end of the
+            // content, so the sign flips here.
+            const delta_y = -event.wheel.y;
+            if (delta_y == 0) break :blk .{};
+            break :blk .{ .event = .{ .pointer_scrolled = .{
+                .position = positionOf(event.wheel.mouse_x, event.wheel.mouse_y),
+                .delta_y = delta_y,
+                .modifiers = .none,
+            } } };
+        },
+
         sdl.SDL_EVENT_KEY_DOWN => .{ .event = .{ .key_down = .{
             .key = keyOf(event.key.key),
             .codepoint = codepointOf(event.key.key),
@@ -242,6 +255,22 @@ test "pointer position is passed through unchanged" {
     const position = translate(&event).event.?.pointer_moved.position;
     try std.testing.expectEqual(@as(f32, 120.5), position.x);
     try std.testing.expectEqual(@as(f32, 40.25), position.y);
+}
+
+test "mouse wheel becomes a scroll event with the framework's sign" {
+    var event = emptyEvent(@intCast(sdl.SDL_EVENT_MOUSE_WHEEL));
+
+    // SDL: positive y is away from the user (scroll up) -> negative delta_y.
+    event.wheel.y = 1;
+    event.wheel.mouse_x = 30;
+    event.wheel.mouse_y = 40;
+    const up = translate(&event).event.?.pointer_scrolled;
+    try std.testing.expectEqual(@as(f32, -1), up.delta_y);
+    try std.testing.expectEqual(@as(f32, 30), up.position.x);
+
+    event.wheel.y = -2;
+    const down = translate(&event).event.?.pointer_scrolled;
+    try std.testing.expectEqual(@as(f32, 2), down.delta_y);
 }
 
 test "unmodelled events are dropped without stopping the loop" {

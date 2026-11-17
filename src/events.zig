@@ -16,11 +16,13 @@ const std = @import("std");
 const geometry = @import("geometry.zig");
 const component = @import("component.zig");
 const layout_mod = @import("layout.zig");
+const text = @import("text.zig");
 
 pub const Point = geometry.Point;
 pub const Rect = geometry.Rect;
 pub const Size = geometry.Size;
 pub const Node = component.Node;
+pub const Placed = layout_mod.Placed;
 pub const Model = layout_mod.Model;
 
 /// Keyboard keys the framework understands. This is a small, stable subset:
@@ -78,6 +80,14 @@ pub const Event = union(enum) {
         button: MouseButton,
         modifiers: Modifiers = .none,
     },
+    /// The scroll wheel (or a scroll gesture) turned at `position`. `delta_y`
+    /// is in wheel notches: positive scrolls the content down (towards its
+    /// end), negative towards the top.
+    pointer_scrolled: struct {
+        position: Point,
+        delta_y: f32,
+        modifiers: Modifiers = .none,
+    },
     /// The window gained or lost focus.
     focus_changed: struct {
         focused: bool,
@@ -114,6 +124,7 @@ pub const Outcome = struct {
 /// Result of a hit test.
 pub const Hit = struct {
     node: *const Node,
+    key: component.Key,
     rect: Rect,
 };
 
@@ -126,35 +137,78 @@ pub const Hit = struct {
 pub fn hitTest(model: Model, position: Point) ?Hit {
     var best: ?Hit = null;
     for (model.items) |item| {
+        // A node can only be hit where it is visible: inside the intersection
+        // of its ancestors' content boxes (`item.clip`). Content scrolled out
+        // of a viewport must not swallow clicks.
+        if (!item.clip.contains(position)) continue;
         if (!item.rect.contains(position)) continue;
         if (!acceptsPointer(item.node)) continue;
-        best = .{ .node = item.node, .rect = item.rect };
+        best = .{ .node = item.node, .key = item.node.key, .rect = item.rect };
     }
     return best;
 }
 
 fn acceptsPointer(node: *const Node) bool {
     return switch (node.kind) {
-        // A button is the only interactive primitive in the MVP.
+        // Buttons and text fields are the interactive primitives.
         .button => |button| button.enabled,
+        .text_field => true,
         // Text and spacers are inert; hit-testing them would make a click on a
         // label fall through to nothing instead of the surrounding button.
         .text, .spacer => false,
-        .box, .row, .column => true,
+        .box, .row, .column, .scroll => true,
     };
 }
 
 /// Tracks the interaction state dispatch needs across events.
 pub const State = struct {
-    /// Node currently under the pointer.
-    hovered: ?*const Node = null,
-    /// Node that received the last pointer-down, i.e. the click target.
+    /// Key of the node currently under the pointer.
+    hovered: ?component.Key = null,
+    /// The node that received the last pointer-down, i.e. the click target.
+    /// Tracked as the node itself: keys may repeat or be absent, and a click
+    /// must reach exactly what was pressed.
     pressed: ?*const Node = null,
     /// Whether the window currently has keyboard focus.
     focused: bool = true,
+    /// Scroll drag in progress, if any.
+    drag_scroll: ?DragScroll = null,
 
     pub const empty: State = .{};
+
+    /// The hover/press summary components use for visual feedback. The pressed
+    /// node contributes its key; nodes without a key never show feedback.
+    pub fn interaction(state: State) Interaction {
+        return .{
+            .hovered = state.hovered,
+            .pressed = if (state.pressed) |node| node.key else null,
+        };
+    }
 };
+
+/// Visual interaction summary for rendering: which key is hovered and which is
+/// pressed. Dispatch maintains it (`State.interaction`); the application hands
+/// it to the runtime (`App.interaction`) before painting so components can
+/// render hover and press feedback.
+pub const Interaction = struct {
+    hovered: ?component.Key = null,
+    pressed: ?component.Key = null,
+
+    pub const none: Interaction = .{};
+};
+
+/// An in-progress pointer drag that scrolls a `scroll` node.
+pub const DragScroll = struct {
+    /// The scroll node being dragged. Used to re-locate its placement after a
+    /// redraw invalidates the previous model.
+    node: *const Node,
+    state: *component.ScrollState,
+    /// Pointer y of the last motion event.
+    last_y: f32,
+};
+
+/// How far one wheel notch scrolls, in pixels: about three lines of the
+/// default text size, matching what desktop toolkits do.
+pub const wheel_step_px: f32 = 60;
 
 /// Dispatches one event against a laid-out model.
 ///
@@ -173,15 +227,26 @@ pub fn dispatch(state: *State, model: Model, event: Event) Outcome {
             state.focused = focus.focused;
             if (!focus.focused) {
                 // Losing focus cancels an in-progress press so a click cannot
-                // complete after the pointer left the window.
+                // complete after the pointer left the window, and an in-progress
+                // scroll drag with it.
                 state.pressed = null;
+                state.drag_scroll = null;
             }
         },
 
         .pointer_moved => |moved| {
+            // A drag inside a scroll region scrolls it; hover tracking still
+            // runs so the hovered state stays truthful.
+            if (state.drag_scroll) |*drag| {
+                const delta = drag.last_y - moved.position.y;
+                drag.last_y = moved.position.y;
+                if (applyScroll(model, drag.node, drag.state, delta)) outcome.needs_redraw = true;
+            }
             const hit = hitTest(model, moved.position);
-            const new_hovered = if (hit) |h| h.node else null;
-            if (new_hovered != state.hovered) {
+            const new_hovered = if (hit) |h| h.key else null;
+            // Compare optionals: both null -> same, one null -> different, both some -> compare values
+            const same = if (new_hovered == null and state.hovered == null) true else if (new_hovered == null or state.hovered == null) false else component.Key.eql(new_hovered.?, state.hovered.?);
+            if (!same) {
                 state.hovered = new_hovered;
                 outcome.needs_redraw = true;
             }
@@ -190,29 +255,211 @@ pub fn dispatch(state: *State, model: Model, event: Event) Outcome {
         .pointer_down => |down| {
             const hit = hitTest(model, down.position);
             state.pressed = if (hit) |h| h.node else null;
+
+            // Clicking a text field gives it keyboard focus and puts the cursor
+            // on the clicked cell; clicking anywhere else drops field focus.
+            const target: ?*component.TextFieldState = if (hit) |h| textFieldState(h.node) else null;
+            if (setFieldFocus(model, target)) outcome.needs_redraw = true;
+            if (target) |field_state| {
+                placeCursor(model, field_state, down.position);
+                outcome.needs_redraw = true;
+            }
             if (state.pressed != null) outcome.needs_redraw = true;
+
+            // Dragging empty space inside a scroll region scrolls it. Buttons
+            // and text fields keep their normal press behaviour.
+            state.drag_scroll = null;
+            if (hit) |h| {
+                const interactive = switch (h.node.kind) {
+                    .button, .text_field => true,
+                    else => false,
+                };
+                if (!interactive) {
+                    if (scrollAt(model, down.position)) |scroll_item| {
+                        state.drag_scroll = .{
+                            .node = scroll_item.node,
+                            .state = scroll_item.node.kind.scroll.state,
+                            .last_y = down.position.y,
+                        };
+                    }
+                }
+            }
         },
 
         .pointer_up => |up| {
             const hit = hitTest(model, up.position);
-            const released_on = if (hit) |h| h.node else null;
 
             // A click completes only when press and release land on the same
-            // node, matching every desktop toolkit.
-            if (state.pressed != null and state.pressed == released_on) {
-                if (invokeClick(state.pressed.?)) outcome.needs_redraw = true;
+            // node, matching every desktop toolkit. The node itself is the
+            // target, so duplicate or missing keys cannot route a click to the
+            // wrong button. A release outside every node cancels the press.
+            if (state.pressed) |pressed_node| {
+                if (hit) |released| {
+                    if (released.node == pressed_node) {
+                        if (invokeClick(pressed_node)) outcome.needs_redraw = true;
+                    }
+                }
+                outcome.needs_redraw = true;
             }
-            if (state.pressed != null) outcome.needs_redraw = true;
             state.pressed = null;
+            state.drag_scroll = null;
         },
 
-        // Keyboard events are delivered to the focused node once focus
-        // management and text input land (Phase 2). The MVP has no keyboard
-        // target, so these events mark nothing to redraw.
-        .key_down, .key_up => {},
+        .pointer_scrolled => |scrolled| {
+            if (scrollAt(model, scrolled.position)) |scroll_item| {
+                const delta = scrolled.delta_y * wheel_step_px;
+                if (applyScroll(model, scroll_item.node, scroll_item.node.kind.scroll.state, delta)) {
+                    outcome.needs_redraw = true;
+                }
+            }
+        },
+
+        .key_down => |key_event| {
+            // Tab is global: it moves keyboard focus between text fields.
+            if (key_event.key == .tab) {
+                if (advanceFocus(model, key_event.modifiers.shift)) outcome.needs_redraw = true;
+            } else if (focusedTextField(model)) |field_state| {
+                // Every other key goes to the focused field. Keys a single-line
+                // field does not handle (Enter, Escape, arrows up/down, unknown)
+                // are accepted and ignored.
+                const changed = switch (key_event.key) {
+                    .character => field_state.insertCodepoint(key_event.codepoint),
+                    .space => field_state.insertCodepoint(' '),
+                    .backspace => field_state.deleteBackward(),
+                    .delete => field_state.deleteForward(),
+                    .left => field_state.moveLeft(),
+                    .right => field_state.moveRight(),
+                    .home => field_state.moveHome(),
+                    .end => field_state.moveEnd(),
+                    else => false,
+                };
+                if (changed) outcome.needs_redraw = true;
+            }
+        },
+        .key_up => {},
     }
 
     return outcome;
+}
+
+/// The text-field state a node edits, or null for every other kind.
+fn textFieldState(node: *const Node) ?*component.TextFieldState {
+    return switch (node.kind) {
+        .text_field => |field| field.state,
+        else => null,
+    };
+}
+
+/// The innermost `scroll` node whose viewport contains `position`, or null.
+fn scrollAt(model: Model, position: Point) ?Placed {
+    var best: ?Placed = null;
+    for (model.items) |item| {
+        if (item.node.kind != .scroll) continue;
+        if (!item.content.contains(position)) continue;
+        if (best == null or item.depth > best.?.depth) best = item;
+    }
+    return best;
+}
+
+/// Scrolls the `scroll` node behind `node` by `delta` pixels, clamped to its
+/// content. Returns true when the offset changed.
+fn applyScroll(model: Model, node: *const Node, scroll_state: *component.ScrollState, delta: f32) bool {
+    const item = model.find(node) orelse return false;
+    const child = node.kind.scroll.child orelse return false;
+    const child_placed = model.find(child) orelse return false;
+    return scroll_state.scrollBy(delta, child_placed.rect.height, item.content.height);
+}
+
+/// The text field that currently has keyboard focus, if any.
+fn focusedTextField(model: Model) ?*component.TextFieldState {
+    for (model.items) |item| {
+        if (textFieldState(item.node)) |field_state| {
+            if (field_state.focused) return field_state;
+        }
+    }
+    return null;
+}
+
+/// Gives keyboard focus to `target` (or clears it when null) and leaves every
+/// other text field unfocused. Returns true when anything changed.
+fn setFieldFocus(model: Model, target: ?*component.TextFieldState) bool {
+    var changed = false;
+    for (model.items) |item| {
+        if (textFieldState(item.node)) |field_state| {
+            const want = if (target) |wanted| field_state == wanted else false;
+            if (field_state.focused != want) {
+                field_state.focused = want;
+                changed = true;
+            }
+        }
+    }
+    return changed;
+}
+
+/// Moves keyboard focus to the next (or previous) text field in layout order,
+/// wrapping around. Returns true when the focus changed.
+fn advanceFocus(model: Model, reverse: bool) bool {
+    const items = model.items;
+    if (items.len == 0) return false;
+
+    // Position of the currently focused field, if any.
+    var current: ?usize = null;
+    for (items, 0..) |item, index| {
+        if (textFieldState(item.node)) |field_state| {
+            if (field_state.focused) {
+                current = index;
+                break;
+            }
+        }
+    }
+
+    if (current) |from| {
+        var offset: usize = 1;
+        while (offset <= items.len) : (offset += 1) {
+            const index = if (reverse)
+                (from + items.len - (offset % items.len)) % items.len
+            else
+                (from + offset) % items.len;
+            if (textFieldState(items[index].node)) |field_state| {
+                return setFieldFocus(model, field_state);
+            }
+        }
+        // A single field keeps its own focus.
+        return false;
+    }
+
+    // Nothing focused yet: Tab picks the first field, Shift+Tab the last.
+    if (reverse) {
+        var index = items.len;
+        while (index > 0) {
+            index -= 1;
+            if (textFieldState(items[index].node)) |field_state| return setFieldFocus(model, field_state);
+        }
+    } else {
+        for (items) |item| {
+            if (textFieldState(item.node)) |field_state| return setFieldFocus(model, field_state);
+        }
+    }
+    return false;
+}
+
+/// Puts the cursor of `target` on the cell nearest to `position`.
+fn placeCursor(model: Model, target: *component.TextFieldState, position: Point) void {
+    for (model.items) |item| {
+        if (textFieldState(item.node)) |field_state| {
+            if (field_state != target) continue;
+            const style = item.node.kind.text_field.style;
+            const scale = text.scaleFor(style.size);
+            const cell_width: f32 = @floatFromInt(@as(u32, text.advance) * scale);
+            const relative = position.x - item.content.x;
+            var cell: usize = 0;
+            if (relative > 0 and cell_width > 0) {
+                cell = @intFromFloat(@floor(relative / cell_width + 0.5));
+            }
+            target.cursor = target.byteOffsetForCell(cell);
+            return;
+        }
+    }
 }
 
 fn invokeClick(node: *const Node) bool {
@@ -353,6 +600,35 @@ test "a click inside the button runs its handler once" {
     try std.testing.expect(state.pressed == null);
 }
 
+test "a release outside every node cancels the press without clicking" {
+    const Counter = struct {
+        calls: usize = 0,
+        fn onClick(context: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.calls += 1;
+        }
+    };
+
+    var counter = Counter{};
+    var fixture: Fixture = .{};
+    try fixture.init(std.testing.allocator, Counter.onClick, &counter);
+    defer fixture.deinit();
+
+    var state = State.empty;
+    _ = dispatch(&state, fixture.model, .{
+        .pointer_down = .{ .position = fixture.buttonRect().center(), .button = .left },
+    });
+    // The release hits no node at all. This used to unwrap a null release
+    // target and crash the dispatch.
+    const outcome = dispatch(&state, fixture.model, .{
+        .pointer_up = .{ .position = Point.init(500, 500), .button = .left },
+    });
+
+    try std.testing.expectEqual(@as(usize, 0), counter.calls);
+    try std.testing.expect(outcome.needs_redraw);
+    try std.testing.expect(state.pressed == null);
+}
+
 test "a release outside the pressed button does not click" {
     const Counter = struct {
         calls: usize = 0,
@@ -413,7 +689,7 @@ test "hovering only redraws when the target changes" {
 
     const enter = dispatch(&state, fixture.model, .{ .pointer_moved = .{ .position = center } });
     try std.testing.expect(enter.needs_redraw);
-    try std.testing.expect(state.hovered == &fixture.button_storage);
+    try std.testing.expect(component.Key.eql(state.hovered.?, fixture.button_storage.key));
 
     // Same target: nothing to redraw.
     const stay = dispatch(&state, fixture.model, .{ .pointer_moved = .{ .position = center } });
@@ -421,7 +697,7 @@ test "hovering only redraws when the target changes" {
 
     const leave = dispatch(&state, fixture.model, .{ .pointer_moved = .{ .position = Point.init(5, 5) } });
     try std.testing.expect(leave.needs_redraw);
-    try std.testing.expect(state.hovered == &fixture.box_storage);
+    try std.testing.expect(component.Key.eql(state.hovered.?, fixture.box_storage.key));
 }
 
 test "close and resize events map to the expected outcome" {
@@ -469,4 +745,319 @@ test "a button without a handler is harmless" {
 test "modifier equality" {
     try std.testing.expect(Modifiers.eql(.none, .none));
     try std.testing.expect(!Modifiers.eql(.{ .shift = true }, .none));
+}
+
+/// Two text fields side by side in a row: A at x 0-40, B at x 50-90.
+const FieldsFixture = struct {
+    buffer_a: [16]u8 = undefined,
+    buffer_b: [16]u8 = undefined,
+    field_a: component.TextFieldState = undefined,
+    field_b: component.TextFieldState = undefined,
+    a_storage: Node = undefined,
+    b_storage: Node = undefined,
+    root_storage: Node = undefined,
+    children: [2]*const Node = undefined,
+    root: *const Node = undefined,
+    engine: layout_mod.Engine = undefined,
+    model: Model = undefined,
+
+    fn init(self: *FieldsFixture, gpa: std.mem.Allocator) !void {
+        self.field_a = component.TextFieldState.init(&self.buffer_a);
+        self.field_b = component.TextFieldState.init(&self.buffer_b);
+        const a = component.TextField.node(&self.a_storage, component.Key.init(1), component.Modifier.none.withSize(40, 20), &self.field_a, .{ .size = 7 });
+        const b = component.TextField.node(&self.b_storage, component.Key.init(2), component.Modifier.none.withSize(40, 20), &self.field_b, .{ .size = 7 });
+        self.children = .{ a, b };
+        self.root = component.Row.node(&self.root_storage, component.Key.init(3), component.Modifier.none.withSize(100, 20), &self.children, 10, .start, .start);
+        self.engine = layout_mod.Engine.init(gpa, .{});
+        self.model = try self.engine.layout(self.root, Size.init(100, 20));
+    }
+
+    fn deinit(self: *FieldsFixture) void {
+        self.engine.deinit();
+    }
+};
+
+test "clicking a text field focuses it and places the cursor" {
+    var fixture: FieldsFixture = .{};
+    try fixture.init(std.testing.allocator);
+    defer fixture.deinit();
+
+    _ = fixture.field_a.insertCodepoint('a');
+    _ = fixture.field_a.insertCodepoint('b');
+    _ = fixture.field_a.insertCodepoint('c');
+
+    var state = State.empty;
+    // x=7 lands in the second cell of field A (cells start at 0, 6, 12).
+    const outcome = dispatch(&state, fixture.model, .{ .pointer_down = .{ .position = Point.init(7, 5), .button = .left } });
+
+    try std.testing.expect(outcome.needs_redraw);
+    try std.testing.expect(fixture.field_a.focused);
+    try std.testing.expect(!fixture.field_b.focused);
+    try std.testing.expectEqual(@as(usize, 1), fixture.field_a.cursor);
+}
+
+test "clicking outside a text field clears focus" {
+    var fixture: FieldsFixture = .{};
+    try fixture.init(std.testing.allocator);
+    defer fixture.deinit();
+
+    var state = State.empty;
+    _ = dispatch(&state, fixture.model, .{ .pointer_down = .{ .position = Point.init(7, 5), .button = .left } });
+    try std.testing.expect(fixture.field_a.focused);
+
+    // x=45 is the gap between the fields: only the row is hit, so focus drops.
+    const outcome = dispatch(&state, fixture.model, .{ .pointer_down = .{ .position = Point.init(45, 5), .button = .left } });
+    try std.testing.expect(outcome.needs_redraw);
+    try std.testing.expect(!fixture.field_a.focused);
+    try std.testing.expect(!fixture.field_b.focused);
+}
+
+test "keyboard events edit the focused text field" {
+    var fixture: FieldsFixture = .{};
+    try fixture.init(std.testing.allocator);
+    defer fixture.deinit();
+
+    var state = State.empty;
+    // Click at x=1 puts the cursor on cell 0.
+    _ = dispatch(&state, fixture.model, .{ .pointer_down = .{ .position = Point.init(1, 5), .button = .left } });
+
+    _ = dispatch(&state, fixture.model, .{ .key_down = .{ .key = .character, .codepoint = 'h' } });
+    _ = dispatch(&state, fixture.model, .{ .key_down = .{ .key = .character, .codepoint = 'i' } });
+    try std.testing.expectEqualStrings("hi", fixture.field_a.text());
+
+    _ = dispatch(&state, fixture.model, .{ .key_down = .{ .key = .left } });
+    _ = dispatch(&state, fixture.model, .{ .key_down = .{ .key = .character, .codepoint = 'X' } });
+    try std.testing.expectEqualStrings("hXi", fixture.field_a.text());
+
+    const backspace = dispatch(&state, fixture.model, .{ .key_down = .{ .key = .backspace } });
+    try std.testing.expect(backspace.needs_redraw);
+    try std.testing.expectEqualStrings("hi", fixture.field_a.text());
+
+    _ = dispatch(&state, fixture.model, .{ .key_down = .{ .key = .end } });
+    _ = dispatch(&state, fixture.model, .{ .key_down = .{ .key = .space } });
+    try std.testing.expectEqualStrings("hi ", fixture.field_a.text());
+
+    // At the end of the text, Delete has nothing to do and asks for no redraw.
+    const nothing = dispatch(&state, fixture.model, .{ .key_down = .{ .key = .delete } });
+    try std.testing.expect(!nothing.needs_redraw);
+
+    // Key releases never change the text.
+    _ = dispatch(&state, fixture.model, .{ .key_up = .{ .key = .character, .codepoint = 'z' } });
+    try std.testing.expectEqualStrings("hi ", fixture.field_a.text());
+
+    // The other field was never touched.
+    try std.testing.expectEqual(@as(usize, 0), fixture.field_b.len);
+    try std.testing.expect(!fixture.field_b.focused);
+}
+
+test "tab moves keyboard focus between text fields and wraps" {
+    var fixture: FieldsFixture = .{};
+    try fixture.init(std.testing.allocator);
+    defer fixture.deinit();
+
+    var state = State.empty;
+
+    // Nothing focused yet: Tab takes the first field.
+    _ = dispatch(&state, fixture.model, .{ .key_down = .{ .key = .tab } });
+    try std.testing.expect(fixture.field_a.focused);
+
+    // Tab advances, wraps around, and Shift+Tab goes back.
+    _ = dispatch(&state, fixture.model, .{ .key_down = .{ .key = .tab } });
+    try std.testing.expect(fixture.field_b.focused);
+    try std.testing.expect(!fixture.field_a.focused);
+
+    _ = dispatch(&state, fixture.model, .{ .key_down = .{ .key = .tab } });
+    try std.testing.expect(fixture.field_a.focused);
+
+    _ = dispatch(&state, fixture.model, .{ .key_down = .{ .key = .tab, .modifiers = .{ .shift = true } } });
+    try std.testing.expect(fixture.field_b.focused);
+    try std.testing.expect(!fixture.field_a.focused);
+}
+
+/// A 100x50 scroll viewport over a 100x200 spacer child.
+const ScrollFixture = struct {
+    scroll_state: component.ScrollState = .{},
+    child_storage: Node = undefined,
+    scroll_storage: Node = undefined,
+    root: *const Node = undefined,
+    engine: layout_mod.Engine = undefined,
+    model: Model = undefined,
+
+    fn init(self: *ScrollFixture, gpa: std.mem.Allocator) !void {
+        const child = component.Spacer.node(&self.child_storage, component.Key.init(1), Size.init(100, 200));
+        self.root = component.Scroll.node(&self.scroll_storage, component.Key.init(2), component.Modifier.none.withSize(100, 50), &self.scroll_state, child);
+        self.engine = layout_mod.Engine.init(gpa, .{});
+        self.model = try self.engine.layout(self.root, Size.init(100, 50));
+    }
+
+    fn deinit(self: *ScrollFixture) void {
+        self.engine.deinit();
+    }
+};
+
+test "mouse wheel scrolls the content under the pointer" {
+    var fixture: ScrollFixture = .{};
+    try fixture.init(std.testing.allocator);
+    defer fixture.deinit();
+
+    var state = State.empty;
+
+    // One notch down scrolls 60 px; ten notches clamp at 150.
+    const first = dispatch(&state, fixture.model, .{ .pointer_scrolled = .{ .position = Point.init(50, 25), .delta_y = 1 } });
+    try std.testing.expect(first.needs_redraw);
+    try std.testing.expectEqual(@as(f32, 60), fixture.scroll_state.offset);
+
+    _ = dispatch(&state, fixture.model, .{ .pointer_scrolled = .{ .position = Point.init(50, 25), .delta_y = 10 } });
+    try std.testing.expectEqual(@as(f32, 150), fixture.scroll_state.offset);
+
+    // Wheel up goes back towards the top and not beyond it.
+    _ = dispatch(&state, fixture.model, .{ .pointer_scrolled = .{ .position = Point.init(50, 25), .delta_y = -5 } });
+    try std.testing.expectEqual(@as(f32, 0), fixture.scroll_state.offset);
+
+    // Outside the viewport the wheel scrolls nothing.
+    const outside = dispatch(&state, fixture.model, .{ .pointer_scrolled = .{ .position = Point.init(50, 80), .delta_y = 1 } });
+    try std.testing.expect(!outside.needs_redraw);
+    try std.testing.expectEqual(@as(f32, 0), fixture.scroll_state.offset);
+}
+
+test "pointer drag scrolls the content" {
+    var fixture: ScrollFixture = .{};
+    try fixture.init(std.testing.allocator);
+    defer fixture.deinit();
+
+    var state = State.empty;
+
+    // Press and drag 20 px up: the content follows the pointer, so the offset
+    // grows by 20.
+    _ = dispatch(&state, fixture.model, .{ .pointer_down = .{ .position = Point.init(50, 30), .button = .left } });
+    try std.testing.expect(state.drag_scroll != null);
+    const moved = dispatch(&state, fixture.model, .{ .pointer_moved = .{ .position = Point.init(50, 10) } });
+    try std.testing.expect(moved.needs_redraw);
+    try std.testing.expectEqual(@as(f32, 20), fixture.scroll_state.offset);
+
+    // Dragging back down clamps at the top.
+    _ = dispatch(&state, fixture.model, .{ .pointer_moved = .{ .position = Point.init(50, 200) } });
+    try std.testing.expectEqual(@as(f32, 0), fixture.scroll_state.offset);
+
+    // After the release the drag is over: moving no longer scrolls.
+    _ = dispatch(&state, fixture.model, .{ .pointer_up = .{ .position = Point.init(50, 200), .button = .left } });
+    try std.testing.expect(state.drag_scroll == null);
+    _ = dispatch(&state, fixture.model, .{ .pointer_moved = .{ .position = Point.init(50, 0) } });
+    try std.testing.expectEqual(@as(f32, 0), fixture.scroll_state.offset);
+}
+
+test "a drag does not swallow button clicks inside a scroll" {
+    const Counter = struct {
+        calls: usize = 0,
+        fn onClick(context: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.calls += 1;
+        }
+    };
+    var counter = Counter{};
+
+    var button_storage: Node = undefined;
+    const button = component.Button.node(&button_storage, component.Key.init(1), component.Modifier.none.withSize(100, 40), "OK", Counter.onClick, &counter);
+    var scroll_state = component.ScrollState{};
+    var scroll_storage: Node = undefined;
+    const root = component.Scroll.node(&scroll_storage, component.Key.init(2), component.Modifier.none.withSize(100, 50), &scroll_state, button);
+
+    var engine = layout_mod.Engine.init(std.testing.allocator, .{});
+    defer engine.deinit();
+    const model = try engine.layout(root, Size.init(100, 50));
+
+    var state = State.empty;
+    _ = dispatch(&state, model, .{ .pointer_down = .{ .position = Point.init(50, 20), .button = .left } });
+    _ = dispatch(&state, model, .{ .pointer_up = .{ .position = Point.init(50, 20), .button = .left } });
+
+    try std.testing.expectEqual(@as(usize, 1), counter.calls);
+    try std.testing.expect(state.drag_scroll == null);
+    try std.testing.expectEqual(@as(f32, 0), scroll_state.offset);
+}
+
+test "content scrolled out of the viewport is not a pointer target" {
+    // A 100x200 button inside a 100x50 scroll, scrolled down 100 px: the
+    // button's border box still reaches y=100, so without clip-aware hit
+    // testing a click at y=55 would land on invisible content.
+    var button_storage: Node = undefined;
+    const button = component.Button.node(&button_storage, component.Key.init(1), component.Modifier.none.withSize(100, 200), "OK", null, null);
+    var scroll_state = component.ScrollState{ .offset = 100 };
+    var scroll_storage: Node = undefined;
+    const root = component.Scroll.node(&scroll_storage, component.Key.init(2), component.Modifier.none.withSize(100, 50), &scroll_state, button);
+
+    var engine = layout_mod.Engine.init(std.testing.allocator, .{});
+    defer engine.deinit();
+    const model = try engine.layout(root, Size.init(100, 50));
+
+    // Inside the viewport the visible part of the button is a target.
+    const hit = hitTest(model, Point.init(50, 25));
+    try std.testing.expect(hit != null);
+    try std.testing.expect(hit.?.node == button);
+
+    // Below the viewport there is nothing to click.
+    try std.testing.expect(hitTest(model, Point.init(50, 55)) == null);
+}
+
+test "a click reaches the pressed node even when keys repeat" {
+    const Counter = struct {
+        calls: usize = 0,
+        fn onClick(context: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.calls += 1;
+        }
+    };
+    var first = Counter{};
+    var second = Counter{};
+
+    // Both buttons share key 1: the click must reach exactly what was pressed.
+    var first_storage: Node = undefined;
+    const b1 = component.Button.node(&first_storage, component.Key.init(1), component.Modifier.none.withSize(40, 20), "A", Counter.onClick, &first);
+    var second_storage: Node = undefined;
+    const b2 = component.Button.node(&second_storage, component.Key.init(1), component.Modifier.none.withSize(40, 20), "B", Counter.onClick, &second);
+    const children = [_]*const Node{ b1, b2 };
+    var root_storage: Node = undefined;
+    const root = component.Row.node(&root_storage, component.Key.init(2), .{}, &children, 10, .start, .start);
+
+    var engine = layout_mod.Engine.init(std.testing.allocator, .{});
+    defer engine.deinit();
+    const model = try engine.layout(root, Size.init(100, 20));
+
+    // The second button sits at x 50-90.
+    var state = State.empty;
+    _ = dispatch(&state, model, .{ .pointer_down = .{ .position = Point.init(60, 10), .button = .left } });
+    const outcome = dispatch(&state, model, .{ .pointer_up = .{ .position = Point.init(60, 10), .button = .left } });
+
+    try std.testing.expect(outcome.needs_redraw);
+    try std.testing.expectEqual(@as(usize, 0), first.calls);
+    try std.testing.expectEqual(@as(usize, 1), second.calls);
+
+    // The interaction summary exposes the pressed node's key.
+    _ = dispatch(&state, model, .{ .pointer_down = .{ .position = Point.init(60, 10), .button = .left } });
+    const summary = state.interaction();
+    try std.testing.expect(summary.pressed != null);
+    try std.testing.expect(component.Key.eql(summary.pressed.?, component.Key.init(1)));
+}
+
+test "a button without a key can be clicked" {
+    const Counter = struct {
+        calls: usize = 0,
+        fn onClick(context: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.calls += 1;
+        }
+    };
+    var counter = Counter{};
+
+    var storage: Node = undefined;
+    const button = component.Button.node(&storage, component.Key.none, component.Modifier.none.withSize(40, 20), "OK", Counter.onClick, &counter);
+
+    var engine = layout_mod.Engine.init(std.testing.allocator, .{});
+    defer engine.deinit();
+    const model = try engine.layout(button, Size.init(100, 40));
+
+    var state = State.empty;
+    _ = dispatch(&state, model, .{ .pointer_down = .{ .position = Point.init(10, 10), .button = .left } });
+    _ = dispatch(&state, model, .{ .pointer_up = .{ .position = Point.init(10, 10), .button = .left } });
+
+    try std.testing.expectEqual(@as(usize, 1), counter.calls);
 }

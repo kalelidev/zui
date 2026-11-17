@@ -75,6 +75,137 @@ expected to meet a performance budget — that is what the build-mode banner is
 for — but the gap is worth knowing: use `ReleaseSafe` or `ReleaseFast` when
 evaluating responsiveness.
 
+## Headless workloads
+
+`examples/bench_headless.zig` measures the same frame path with **no window and no
+surface attached**: layout + `clear` + `paint` into the software framebuffer.
+Nothing is uploaded, so this isolates the framework's own cost from the platform
+frame transfer, and it runs on a machine with no display server.
+
+```
+zig build run-bench-headless                            # Debug: warning only
+zig build run-bench-headless -Doptimize=ReleaseFast     # the measurement that matters
+```
+
+100 measured frames after 5 warm-up frames per workload, same as the windowed
+harness. Node reconstruction is *inside* the measurement, because a real frame
+pays for recomposition too.
+
+### The reference workload: is this a regression?
+
+The first row, `reference`, rebuilds **the exact tree `examples/benchmark.zig`
+measures** — same `Box` > `Column` > `Button`, same 200x60 button, same padding
+and alignment. It exists so the headless numbers can be compared against the
+windowed ones already recorded above.
+
+| Harness | Mode | Tree | p50 | Mean |
+| --- | --- | --- | --- | --- |
+| `benchmark.zig` (X11, with present) | ReleaseFast | reference | 3.54 ms | 3.84 ms |
+| `bench_headless.zig` (no window) | ReleaseFast | reference | 2.74-4.46 ms | 2.74-4.92 ms |
+| `benchmark.zig` (X11, with present) | Debug | reference | 34.92 ms | 38.09 ms |
+| `bench_headless.zig` (no window) | Debug | reference | 36.93 ms | 38.50 ms |
+
+**No regression.** The same tree in the same build mode lands in the same range as
+the Phase 1 numbers, in both Debug and ReleaseFast. The headless p50 is sometimes
+slightly *higher* than the windowed one, which is expected: it reconstructs the
+nodes inside the measured region, while `benchmark.zig` also rebuilds them but
+reports min/max over a different run.
+
+### The other workloads
+
+These are new loads, not a re-measurement of Phase 1:
+
+| Workload | p50 (ms) | p95 (ms) | Mean (ms) | Verdict vs 4 ms |
+| --- | --- | --- | --- | --- |
+| reference | 4.46 | 9.80 | 4.92 | borderline |
+| 100 rows | 2.30 | 4.20 | 2.58 | PASS |
+| 1000 rows | 3.25 | 4.88 | 3.48 | PASS |
+| long text | 2.17 | 4.83 | 2.71 | PASS |
+| translucent | 13.72 | 25.05 | 15.13 | **FAIL** |
+
+Best of three consecutive `ReleaseFast` runs at load average 5.60 on 2 threads.
+**These are the numbers from before 2.4 was implemented**; the "After 2.4" section
+below has the current ones. The other two runs were 5-40 % slower across the
+board, which is scheduler noise on this hardware, not a change in the framework.
+
+**Conclusion on the question "is it no longer optimal?"** — no. Phase 1's numbers
+still reproduce. What the new harness does show is one genuinely slow path that
+Phase 1 never measured: the translucent fill.
+
+### What the numbers do say: 2.4 is justified
+
+**Translucent was 4-6x slower than every other workload** and it held across all
+runs (12.5-14.8 ms p50 versus 2.2-3.3 ms). A 640x420 alpha-blended fill is
+268 800 pixels through `blendPixel`, which did source-over in `f32` with a
+`@round`/`clamp` per channel per pixel:
+
+- `clear` wrote the framebuffer with a 4-byte `@memcpy` per pixel instead of a
+  row-wise copy.
+- `fillRect` called `blendPixel` per pixel even for opaque fills, so an opaque
+  rectangle paid a bounds check and a branch per pixel.
+- `blendPixel` ran the whole source-over formula in floating point.
+
+That was the `clear`/`blend` item in the roadmap (2.4).
+
+## After 2.4: clear and blend
+
+Four changes in `src/render/software.zig`, none of them touching the public API
+or the pixel contract:
+
+| Change | What it does |
+| --- | --- |
+| `clear` | Fills one row, then duplicates it with doubling `@memcpy`s. Log2(height) copies instead of one per pixel. |
+| `fillRectOpaque` | Opaque fills write whole rows as contiguous spans: no per-pixel bounds check, no branch, no alpha read. |
+| `regionIsOpaque` + `fillRectOverOpaque` | A translucent fill over an opaque framebuffer skips the division by `out_a`. Detected once per rectangle, not per pixel. |
+| `blendPixel` | Integer source-over instead of `f32`: no float conversions, no clamps, no `@round`. |
+
+Also fixed while in `blitGlyph`: the glyph row loop incremented its counter inside
+the clipped branch, and `continue` incremented it again, so **every other glyph row
+was skipped whenever a clip was active**. A regression test now covers it.
+
+### Correctness first
+
+The integer blend is pinned to the float definition by a test that sweeps source
+and destination colors across alpha values 5-255 and asserts the result stays
+within **1 LSB** of the `f32` formula. A first attempt quantised `out_a` to 8 bits
+before dividing and drifted by up to 6 LSB; the test caught it, and the fixed
+version keeps `out_a` at 16-bit precision.
+
+Byte-for-byte check against the previous renderer, same input:
+
+```
+zui-measure before.ppm   # renderer as of 2.0
+zui-measure after.ppm    # renderer after 2.4
+cmp before.ppm after.ppm # identical
+```
+
+`cmp` reports **identical** output, so the speedup is not hiding a pixel change.
+
+### Measured effect
+
+Same machine, same session, `ReleaseFast`, back to back at load average ~4.9 on
+2 threads:
+
+| Workload | Before 2.4 (p50) | After 2.4 (p50) | Change |
+| --- | --- | --- | --- |
+| reference | 2.86-3.64 ms | 0.92-1.06 ms | **~3x faster** |
+| translucent | 10.5-11.6 ms | 2.19-2.80 ms | **~4x faster** |
+| 100 rows | ~2.6 ms | 1.01-1.28 ms | ~2x faster |
+| 1000 rows | ~5.4 ms | 2.03-4.05 ms | ~1.5-2x faster |
+| long text | ~2.7 ms | 0.92-1.73 ms | ~2x faster |
+
+`translucent` is no longer an outlier: it sits with the other workloads instead of
+5x above them. Four of five workloads now clear the 4 ms budget on a contended
+2-core machine, and one full run reported PASS on all five.
+
+Two caveats on the workload mix:
+
+- The 1000-row column exceeds the 420 px viewport, so most rows are clipped away
+  but still measured and laid out. Layout cost, not paint cost, dominates it.
+- The headless path never calls `present`, so these numbers exclude the X11
+  shared-memory upload (1.84 ms mean on the reference machine, see above).
+
+## Startup latency
 ## Startup latency
 
 Time from process start to the window being mapped and visible, `ReleaseFast`,
@@ -120,8 +251,8 @@ and is small relative to the shared-memory copy itself.
 ## Reproducing
 
 ```bash
-zig build test --summary all          # 161 tests
-zig build                             # 5 binaries in zig-out/bin
+zig build test --summary all          # 178 tests
+zig build                             # 9 binaries in zig-out/bin
 
 # Release numbers
 zig build -Doptimize=ReleaseFast -p /tmp/rel

@@ -19,6 +19,9 @@ const layout = @import("layout.zig");
 const theme_mod = @import("theme.zig");
 const text = @import("text.zig");
 const software = @import("render/software.zig");
+const events_mod = @import("events.zig");
+
+pub const Interaction = events_mod.Interaction;
 
 pub const Rect = geometry.Rect;
 pub const Point = geometry.Point;
@@ -29,18 +32,27 @@ pub const Model = layout.Model;
 pub const Node = component.Node;
 pub const Renderer = software.Renderer;
 
-/// Paints `model` into `renderer` using `theme`.
-pub fn paint(model: Model, renderer: *Renderer, theme: Theme) void {
+/// Paints `model` into `renderer` using `theme`, rendering hover and press
+/// feedback from `interaction`.
+pub fn paint(model: Model, renderer: *Renderer, theme: Theme, interaction: Interaction) void {
     for (model.items) |item| {
-        paintNode(item, renderer, theme);
+        paintNode(item, renderer, theme, interaction);
     }
 }
 
-fn paintNode(item: layout.Placed, renderer: *Renderer, theme: Theme) void {
+fn paintNode(item: layout.Placed, renderer: *Renderer, theme: Theme, interaction: Interaction) void {
     const node = item.node;
 
+    // Pop clips until we reach this node's depth. This keeps the stack
+    // aligned with the flat layout model: a sibling at the same depth
+    // replaces its predecessor's clip, and a child adds on top.
+    while (renderer.clip_stack.items.len > item.depth) {
+        renderer.popClip();
+    }
+
     // Background and border come first: they belong to the border box, not to
-    // the content box.
+    // the content box. They are drawn before the content clip is pushed so
+    // padding and borders are never clipped.
     if (node.modifier.background) |background| {
         renderer.fillRect(item.rect, background);
     }
@@ -48,6 +60,11 @@ fn paintNode(item: layout.Placed, renderer: *Renderer, theme: Theme) void {
         const border_color = node.modifier.border_color orelse theme.palette.border;
         renderer.strokeRect(item.rect, EdgeInsets.all(node.modifier.border_width), border_color);
     }
+
+    // Push the content clip so children and text are clipped to the content
+    // box. A zero-sized content box produces no clip; children fall back to
+    // the parent's clip (or the framebuffer if there is none).
+    _ = renderer.pushClip(item.content);
 
     switch (node.kind) {
         .spacer => {},
@@ -57,12 +74,26 @@ fn paintNode(item: layout.Placed, renderer: *Renderer, theme: Theme) void {
                 content.text,
                 content.style.color orelse theme.palette.on_background,
                 content.style.size,
+                content.style.line_height,
             );
+        },
+        .text_field => |field| {
+            paintTextField(renderer, item.content, field, theme);
         },
         .button => |button| {
             // A button paints its own surface so it is visible without the
-            // caller supplying a background modifier.
-            renderer.fillRect(item.rect, theme.palette.primary);
+            // caller supplying a background modifier. The surface carries the
+            // interaction feedback: lighter under the pointer, darker while
+            // actively pressed, muted when disabled.
+            var surface = theme.palette.primary;
+            if (!button.enabled) {
+                surface = mix(surface, theme.palette.background, 0.5);
+            } else if (isPressed(interaction, node.key)) {
+                surface = mix(surface, Color.black, 0.18);
+            } else if (isHovered(interaction, node.key)) {
+                surface = mix(surface, Color.white, 0.12);
+            }
+            renderer.fillRect(item.rect, surface);
             const label_color = if (button.enabled)
                 theme.palette.on_primary
             else
@@ -71,6 +102,10 @@ fn paintNode(item: layout.Placed, renderer: *Renderer, theme: Theme) void {
             // The label is centred inside the content box. `layout.zig` reserves
             // `button_padding` for it, so drawing at the content origin instead
             // would pin the text to the top-left corner.
+            // Labels are single-line in practice; when one does contain a line
+            // break it must advance exactly like layout measured it, which uses
+            // the default text style.
+            const label_content = component.TextContent{ .text = button.label };
             const label_size = text.measureSize(button.label, theme.body.size);
             const label_x = item.content.x + geometry.Alignment.center.offset(item.content.width, label_size.width);
             const label_y = item.content.y + geometry.Alignment.center.offset(item.content.height, label_size.height);
@@ -79,12 +114,114 @@ fn paintNode(item: layout.Placed, renderer: *Renderer, theme: Theme) void {
                 button.label,
                 label_color,
                 theme.body.size,
+                label_content.style.line_height,
             );
         },
         // Containers and boxes draw nothing themselves; their children are
         // separate entries in the model.
-        .box, .row, .column => {},
+        .box, .row, .column, .scroll => {},
     }
+}
+
+/// Paints a single-line text field: the visible window of its text plus, while
+/// the field has keyboard focus, the text cursor. The window scrolls just
+/// enough to keep the cursor cell visible; the clip stack already limits
+/// everything to the content box.
+fn paintTextField(renderer: *Renderer, content: Rect, field: component.TextFieldContent, theme: Theme) void {
+    const state = field.state;
+    const style = field.style;
+    const fill = style.color orelse theme.palette.on_background;
+
+    const scale = text.scaleFor(style.size);
+    const cell_width: f32 = @floatFromInt(@as(u32, text.advance) * scale);
+    const ink_width: f32 = @floatFromInt(@as(u32, text.glyph_width) * scale);
+    const glyph_line: f32 = @floatFromInt(@as(u32, text.glyph_height) * scale);
+
+    // Same geometry the renderer's line drawing uses: a whole-pixel origin and
+    // the narrower of the content box and the active clip as the right edge.
+    const x0 = @round(content.x);
+    const clip_right = @min(content.x + content.width, renderer.currentClip().right());
+
+    // How many cells fit with their whole ink inside the box.
+    var fit: usize = 0;
+    var edge = x0;
+    while (edge + ink_width <= clip_right) : (fit += 1) {
+        edge += cell_width;
+    }
+
+    // Scroll just enough to keep the cursor on the last visible cell.
+    const caret_cell = state.cursorCell();
+    const offset: usize = if (state.focused and fit > 0 and caret_cell >= fit)
+        caret_cell + 1 - fit
+    else
+        0;
+
+    // Byte range of the visible window.
+    var start_byte: usize = state.len;
+    var end_byte: usize = state.len;
+    {
+        var cell: usize = 0;
+        var previous: usize = 0;
+        var iterator = text.codepoints(state.text());
+        while (iterator.next()) |_| {
+            if (cell == offset) start_byte = previous;
+            if (cell == offset + fit) {
+                end_byte = previous;
+                break;
+            }
+            previous = iterator.index;
+            cell += 1;
+        }
+    }
+
+    renderer.drawText(
+        geometry.Point.init(x0, content.y),
+        state.text()[start_byte..end_byte],
+        fill,
+        style.size,
+        style.line_height,
+    );
+
+    // The cursor is a thin bar at the cursor's cell. The clip stack hides it
+    // when it would fall outside the box.
+    if (state.focused) {
+        const caret_x = x0 + @as(f32, @floatFromInt(caret_cell - offset)) * cell_width;
+        renderer.fillRect(Rect.init(caret_x, content.y, @floatFromInt(scale), glyph_line), fill);
+    }
+}
+
+/// True when `key` is the hovered node's key. Nodes without a key never show
+/// feedback: keys are what ties a description to the interaction state.
+fn isHovered(interaction: Interaction, key: component.Key) bool {
+    if (key.isNone()) return false;
+    return if (interaction.hovered) |hovered| component.Key.eql(hovered, key) else false;
+}
+
+/// True when `key` is both pressed and under the pointer: dragging out of a
+/// held button un-presses it visually, like every desktop toolkit.
+fn isPressed(interaction: Interaction, key: component.Key) bool {
+    if (key.isNone()) return false;
+    const pressing = if (interaction.pressed) |pressed| component.Key.eql(pressed, key) else false;
+    return pressing and isHovered(interaction, key);
+}
+
+/// Mixes `base` towards `target` by `t` (0 = base, 1 = target), rounding per
+/// channel and keeping base's alpha. Used for the button's hover, press and
+/// disabled shades.
+fn mix(base: Color, target: Color, t: f32) Color {
+    return .{
+        .r = mixChannel(base.r, target.r, t),
+        .g = mixChannel(base.g, target.g, t),
+        .b = mixChannel(base.b, target.b, t),
+        .a = base.a,
+    };
+}
+
+fn mixChannel(from: u8, to: u8, t: f32) u8 {
+    const clamped = std.math.clamp(t, 0, 1);
+    const f: f32 = @floatFromInt(from);
+    const v: f32 = @floatFromInt(to);
+    return @intFromFloat(@round(f + (v - f) * clamped));
 }
 
 test "painting a spacer leaves the framebuffer untouched" {
@@ -99,7 +236,7 @@ test "painting a spacer leaves the framebuffer untouched" {
     defer renderer.deinit();
     renderer.clear(Color.black);
 
-    paint(model, &renderer, Theme.light);
+    paint(model, &renderer, Theme.light, .none);
     try std.testing.expect(Color.eql(Color.black, renderer.getPixel(0, 0)));
 }
 
@@ -122,7 +259,7 @@ test "painting a box fills its background" {
     defer renderer.deinit();
     renderer.clear(Color.black);
 
-    paint(model, &renderer, Theme.light);
+    paint(model, &renderer, Theme.light, .none);
     try std.testing.expect(Color.eql(Color.fromRgb(0xFF0000), renderer.getPixel(5, 5)));
     try std.testing.expect(Color.eql(Color.black, renderer.getPixel(15, 15)));
 }
@@ -144,7 +281,7 @@ test "painting text puts ink inside the content box" {
     defer renderer.deinit();
     renderer.clear(Color.black);
 
-    paint(model, &renderer, Theme.light);
+    paint(model, &renderer, Theme.light, .none);
 
     // 'H' has ink in its left column; nothing paints outside the glyph cell.
     try std.testing.expect(Color.eql(Color.white, renderer.getPixel(0, 0)));
@@ -163,7 +300,7 @@ test "a button fills its box with the primary color" {
     defer renderer.deinit();
     renderer.clear(Color.black);
 
-    paint(model, &renderer, Theme.light);
+    paint(model, &renderer, Theme.light, .none);
 
     const corner = renderer.getPixel(0, 0);
     try std.testing.expect(Color.eql(Theme.light.palette.primary, corner));
@@ -181,7 +318,7 @@ test "a button centres its label instead of pinning it to the corner" {
     defer renderer.deinit();
     renderer.clear(Color.black);
 
-    paint(model, &renderer, Theme.light);
+    paint(model, &renderer, Theme.light, .none);
 
     // 'I' is a narrow glyph with ink on its middle column. At 14px it must appear
     // near the horizontal centre of the 80px wide button, not at the left edge.
@@ -215,7 +352,7 @@ test "paint is a no-op on an empty model" {
     defer renderer.deinit();
     renderer.clear(Color.black);
 
-    paint(.{ .items = &.{}, .size = geometry.Size.zero }, &renderer, Theme.light);
+    paint(.{ .items = &.{}, .size = geometry.Size.zero }, &renderer, Theme.light, .none);
     try std.testing.expect(Color.eql(Color.black, renderer.getPixel(0, 0)));
 }
 
@@ -240,7 +377,7 @@ test "text metrics from layout match what the renderer advances" {
     var renderer = try Renderer.init(std.testing.allocator, geometry.Size.init(200, 40));
     defer renderer.deinit();
     renderer.clear(Color.black);
-    paint(model, &renderer, Theme.light);
+    paint(model, &renderer, Theme.light, .none);
 
     // The last column of the measured box may hold ink; one pixel past it may not.
     const last_x: u32 = @intFromFloat(size.width);
@@ -248,4 +385,278 @@ test "text metrics from layout match what the renderer advances" {
     while (x < 200) : (x += 1) {
         try std.testing.expect(Color.eql(Color.black, renderer.getPixel(x, 0)));
     }
+}
+
+test "multi-line text paints every line at the style line height" {
+    var storage: Node = undefined;
+    const label = component.Text.node(
+        &storage,
+        component.Key.none,
+        .{},
+        .{ .text = "H\nH", .style = .{ .size = 7, .line_height = 20, .color = Color.white } },
+    );
+
+    var engine = layout.Engine.init(std.testing.allocator, .{});
+    defer engine.deinit();
+    const model = try engine.layout(label, geometry.Size.init(30, 40));
+
+    var renderer = try Renderer.init(std.testing.allocator, geometry.Size.init(30, 40));
+    defer renderer.deinit();
+    renderer.clear(Color.black);
+
+    paint(model, &renderer, Theme.light, .none);
+
+    // First line at the top, second line 20 px below (the style line height),
+    // and no ink in the gap.
+    try std.testing.expect(Color.eql(Color.white, renderer.getPixel(0, 0)));
+    try std.testing.expect(Color.eql(Color.black, renderer.getPixel(0, 10)));
+    try std.testing.expect(Color.eql(Color.white, renderer.getPixel(0, 20)));
+}
+
+test "text that overflows its box is elided instead of painted outside" {
+    var storage: Node = undefined;
+    const label = component.Text.node(
+        &storage,
+        component.Key.none,
+        component.Modifier.none.withSize(12, 20),
+        .{ .text = "HELLO", .style = .{ .size = 7, .color = Color.white } },
+    );
+
+    var engine = layout.Engine.init(std.testing.allocator, .{});
+    defer engine.deinit();
+    const model = try engine.layout(label, geometry.Size.init(30, 20));
+
+    var renderer = try Renderer.init(std.testing.allocator, geometry.Size.init(30, 20));
+    defer renderer.deinit();
+    renderer.clear(Color.black);
+
+    paint(model, &renderer, Theme.light, .none);
+
+    // The 12 px box shows 'H' plus an ellipsis; nothing lands outside it.
+    try std.testing.expect(Color.eql(Color.white, renderer.getPixel(0, 0)));
+    try std.testing.expect(Color.eql(Color.white, renderer.getPixel(8, 3)));
+    try std.testing.expect(Color.eql(Color.black, renderer.getPixel(6, 0)));
+    try std.testing.expect(Color.eql(Color.black, renderer.getPixel(13, 0)));
+}
+
+test "a focused text field renders its cursor" {
+    var buffer: [16]u8 = undefined;
+    var field_state = component.TextFieldState.init(&buffer);
+    _ = field_state.insertCodepoint('a');
+    _ = field_state.insertCodepoint('b');
+    field_state.focused = true;
+
+    var storage: Node = undefined;
+    const field = component.TextField.node(
+        &storage,
+        component.Key.init(1),
+        component.Modifier.none.withSize(40, 20),
+        &field_state,
+        .{ .size = 7, .color = Color.white },
+    );
+
+    var engine = layout.Engine.init(std.testing.allocator, .{});
+    defer engine.deinit();
+    const model = try engine.layout(field, geometry.Size.init(40, 20));
+
+    var renderer = try Renderer.init(std.testing.allocator, geometry.Size.init(40, 20));
+    defer renderer.deinit();
+    renderer.clear(Color.black);
+    paint(model, &renderer, Theme.light, .none);
+
+    // The cursor sits after "ab" (cells 0 and 1), on cell 2 at x=12: a bar
+    // from row 0 to row 6 and nothing below it.
+    try std.testing.expect(Color.eql(Color.white, renderer.getPixel(12, 0)));
+    try std.testing.expect(Color.eql(Color.white, renderer.getPixel(12, 6)));
+    try std.testing.expect(Color.eql(Color.black, renderer.getPixel(12, 7)));
+
+    // An unfocused field shows no cursor.
+    field_state.focused = false;
+    renderer.clear(Color.black);
+    paint(model, &renderer, Theme.light, .none);
+    try std.testing.expect(Color.eql(Color.black, renderer.getPixel(12, 0)));
+}
+
+test "a text field scrolls its text to keep the cursor visible" {
+    // A 5 px wide field shows exactly one cell at a time.
+    var buffer: [16]u8 = undefined;
+    var field_state = component.TextFieldState.init(&buffer);
+    _ = field_state.insertCodepoint('A');
+    _ = field_state.insertCodepoint('B');
+
+    var storage: Node = undefined;
+    const field = component.TextField.node(
+        &storage,
+        component.Key.init(1),
+        component.Modifier.none.withSize(5, 20),
+        &field_state,
+        .{ .size = 7, .color = Color.white },
+    );
+
+    var engine = layout.Engine.init(std.testing.allocator, .{});
+    defer engine.deinit();
+    const model = try engine.layout(field, geometry.Size.init(20, 20));
+
+    var renderer = try Renderer.init(std.testing.allocator, geometry.Size.init(20, 20));
+    defer renderer.deinit();
+
+    // Focused with the cursor at the end (cell 2): the window scrolls past
+    // both glyphs and only the cursor is visible, at the first cell.
+    field_state.focused = true;
+    renderer.clear(Color.black);
+    paint(model, &renderer, Theme.light, .none);
+    try std.testing.expect(Color.eql(Color.white, renderer.getPixel(0, 3)));
+    try std.testing.expect(Color.eql(Color.black, renderer.getPixel(1, 0)));
+
+    // Unfocused: the window shows the start of the text instead ('A' has ink
+    // on row 0 at columns 1-3, and no cursor at column 0).
+    field_state.focused = false;
+    renderer.clear(Color.black);
+    paint(model, &renderer, Theme.light, .none);
+    try std.testing.expect(Color.eql(Color.white, renderer.getPixel(1, 0)));
+    try std.testing.expect(Color.eql(Color.black, renderer.getPixel(0, 0)));
+}
+
+test "scrolled content is clipped to the viewport" {
+    // A 40x200 red box behind a 40x20 viewport: rows below the viewport stay
+    // untouched even though the child covers them.
+    var child_storage: Node = undefined;
+    const child = component.Box.node(
+        &child_storage,
+        component.Key.init(1),
+        component.Modifier.none.withSize(40, 200).withBackground(Color.fromRgb(0xFF0000)),
+        null,
+        .start,
+        .start,
+    );
+    var scroll_state = component.ScrollState{};
+    var storage: Node = undefined;
+    const scroll = component.Scroll.node(&storage, component.Key.init(2), component.Modifier.none.withSize(40, 20), &scroll_state, child);
+
+    var engine = layout.Engine.init(std.testing.allocator, .{});
+    defer engine.deinit();
+    const model = try engine.layout(scroll, geometry.Size.init(40, 40));
+
+    var renderer = try Renderer.init(std.testing.allocator, geometry.Size.init(40, 40));
+    defer renderer.deinit();
+    renderer.clear(Color.black);
+    paint(model, &renderer, Theme.light, .none);
+
+    try std.testing.expect(Color.eql(Color.fromRgb(0xFF0000), renderer.getPixel(5, 19)));
+    try std.testing.expect(Color.eql(Color.black, renderer.getPixel(5, 20)));
+}
+
+test "the scroll offset moves the child behind the viewport" {
+    // Two 40x100 boxes (red on top, blue below) behind a 40x20 viewport. At
+    // offset 90 the red box covers rows 0-9 and the blue box rows 10-19, so
+    // the visible colors prove the offset moved the content.
+    var red_storage: Node = undefined;
+    const red = component.Box.node(&red_storage, component.Key.init(1), component.Modifier.none.withSize(40, 100).withBackground(Color.fromRgb(0xFF0000)), null, .start, .start);
+    var blue_storage: Node = undefined;
+    const blue = component.Box.node(&blue_storage, component.Key.init(2), component.Modifier.none.withSize(40, 100).withBackground(Color.fromRgb(0x0000FF)), null, .start, .start);
+    var children = [_]*const Node{ red, blue };
+    var column_storage: Node = undefined;
+    const column = component.Column.node(&column_storage, component.Key.init(3), .{}, &children, 0, .start, .start);
+    var scroll_state = component.ScrollState{ .offset = 90 };
+    var storage: Node = undefined;
+    const scroll = component.Scroll.node(&storage, component.Key.init(4), component.Modifier.none.withSize(40, 20), &scroll_state, column);
+
+    var engine = layout.Engine.init(std.testing.allocator, .{});
+    defer engine.deinit();
+    const model = try engine.layout(scroll, geometry.Size.init(40, 40));
+
+    var renderer = try Renderer.init(std.testing.allocator, geometry.Size.init(40, 40));
+    defer renderer.deinit();
+    renderer.clear(Color.black);
+    paint(model, &renderer, Theme.light, .none);
+
+    try std.testing.expect(Color.eql(Color.fromRgb(0xFF0000), renderer.getPixel(5, 5)));
+    try std.testing.expect(Color.eql(Color.fromRgb(0x0000FF), renderer.getPixel(5, 15)));
+}
+
+test "button surfaces show hover, press and disabled feedback" {
+    var storage: Node = undefined;
+    const button = component.Button.node(&storage, component.Key.init(1), component.Modifier.none.withSize(20, 40), "OK", null, null);
+
+    var engine = layout.Engine.init(std.testing.allocator, .{});
+    defer engine.deinit();
+    const model = try engine.layout(button, geometry.Size.init(20, 40));
+
+    var renderer = try Renderer.init(std.testing.allocator, geometry.Size.init(20, 40));
+    defer renderer.deinit();
+
+    const primary = Theme.light.palette.primary;
+    // (2, 38) is surface: below the centred label.
+
+    // Normal: the plain surface.
+    renderer.clear(Color.black);
+    paint(model, &renderer, Theme.light, .none);
+    try std.testing.expect(Color.eql(primary, renderer.getPixel(2, 38)));
+
+    // Hover: brighter than the plain surface.
+    renderer.clear(Color.black);
+    paint(model, &renderer, Theme.light, .{ .hovered = component.Key.init(1) });
+    const hover = renderer.getPixel(2, 38);
+    try std.testing.expect(!Color.eql(hover, primary));
+    try std.testing.expect(hover.r > primary.r or hover.g > primary.g or hover.b > primary.b);
+
+    // Pressed and hovered: darker than the plain surface.
+    renderer.clear(Color.black);
+    paint(model, &renderer, Theme.light, .{ .hovered = component.Key.init(1), .pressed = component.Key.init(1) });
+    const press = renderer.getPixel(2, 38);
+    try std.testing.expect(!Color.eql(press, primary));
+    try std.testing.expect(press.r < primary.r or press.g < primary.g or press.b < primary.b);
+
+    // Pressed but dragged out: no press feedback, the plain surface shows.
+    renderer.clear(Color.black);
+    paint(model, &renderer, Theme.light, .{ .hovered = component.Key.init(2), .pressed = component.Key.init(1) });
+    try std.testing.expect(Color.eql(primary, renderer.getPixel(2, 38)));
+
+    // Disabled: a muted surface, between the palette colors.
+    var disabled_node = button.*;
+    disabled_node.kind.button.enabled = false;
+    const disabled_root: *const Node = &disabled_node;
+    const disabled_model = try engine.layout(disabled_root, geometry.Size.init(20, 40));
+    renderer.clear(Color.black);
+    paint(disabled_model, &renderer, Theme.light, .{ .hovered = component.Key.init(1) });
+    const off = renderer.getPixel(2, 38);
+    try std.testing.expect(!Color.eql(off, primary));
+    try std.testing.expect(!Color.eql(off, Theme.light.palette.background));
+}
+
+test "oversized children are clipped to the parent content box" {
+    // A 100x100 red child inside a 20x20 box with 4 px padding: the content
+    // box is (4,4,12,12) and the child's overflow reaches neither the padding
+    // nor the world outside.
+    var child_storage: Node = undefined;
+    const child = component.Box.node(
+        &child_storage,
+        component.Key.init(1),
+        component.Modifier.none.withSize(100, 100).withBackground(Color.fromRgb(0xFF0000)),
+        null,
+        .start,
+        .start,
+    );
+    var storage: Node = undefined;
+    const box = component.Box.node(
+        &storage,
+        component.Key.init(2),
+        component.Modifier.none.withSize(20, 20).withPadding(geometry.EdgeInsets.all(4)),
+        child,
+        .start,
+        .start,
+    );
+
+    var engine = layout.Engine.init(std.testing.allocator, .{});
+    defer engine.deinit();
+    const model = try engine.layout(box, geometry.Size.init(100, 100));
+
+    var renderer = try Renderer.init(std.testing.allocator, geometry.Size.init(100, 100));
+    defer renderer.deinit();
+    renderer.clear(Color.black);
+    paint(model, &renderer, Theme.light, .none);
+
+    try std.testing.expect(Color.eql(Color.fromRgb(0xFF0000), renderer.getPixel(5, 5)));
+    try std.testing.expect(Color.eql(Color.black, renderer.getPixel(2, 2)));
+    try std.testing.expect(Color.eql(Color.black, renderer.getPixel(17, 17)));
 }

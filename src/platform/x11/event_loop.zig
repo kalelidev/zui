@@ -99,9 +99,20 @@ pub fn translate(
 
         @intCast(xcb.XCB_BUTTON_PRESS) => blk: {
             const press: *const xcb.xcb_button_press_event_t = @ptrCast(@alignCast(event));
-            // Buttons 4-7 are the scroll wheel; the framework does not model
-            // scrolling yet, so they are dropped rather than misreported.
-            if (press.detail > 3) break :blk .{};
+            // Buttons 4/5 are the vertical scroll wheel (6/7 are horizontal
+            // and stay unmodelled). Wheel presses have no matching release.
+            if (press.detail > 3) {
+                const delta_y: f32 = switch (press.detail) {
+                    4 => -1, // wheel up: towards the top of the content
+                    5 => 1, // wheel down: towards the end
+                    else => break :blk .{},
+                };
+                break :blk .{ .event = .{ .pointer_scrolled = .{
+                    .position = positionOf(press.event_x, press.event_y),
+                    .delta_y = delta_y,
+                    .modifiers = modifiersOf(press.state),
+                } } };
+            }
             break :blk .{ .event = .{ .pointer_down = .{
                 .position = positionOf(press.event_x, press.event_y),
                 .button = buttonOf(press.detail),
@@ -334,11 +345,22 @@ test "mouse buttons map from X11 numbering" {
     try std.testing.expectEqual(events_mod.MouseButton.right, translate(&event, null, 0, 0).event.?.pointer_down.button);
 }
 
-test "scroll wheel buttons are dropped, not misreported" {
+test "scroll wheel buttons become scroll events" {
     var typed: xcb.xcb_button_press_event_t = std.mem.zeroes(xcb.xcb_button_press_event_t);
     typed.response_type = @intCast(xcb.XCB_BUTTON_PRESS);
     typed.detail = 4; // wheel up
-    const event = genericOf(xcb.xcb_button_press_event_t, typed);
+    var event = genericOf(xcb.xcb_button_press_event_t, typed);
+    const up = translate(&event, null, 0, 0).event.?.pointer_scrolled;
+    try std.testing.expectEqual(@as(f32, -1), up.delta_y);
+
+    typed.detail = 5; // wheel down
+    event = genericOf(xcb.xcb_button_press_event_t, typed);
+    const down = translate(&event, null, 0, 0).event.?.pointer_scrolled;
+    try std.testing.expectEqual(@as(f32, 1), down.delta_y);
+
+    // Horizontal wheel buttons stay unmodelled.
+    typed.detail = 6;
+    event = genericOf(xcb.xcb_button_press_event_t, typed);
     try std.testing.expect(translate(&event, null, 0, 0).event == null);
 }
 

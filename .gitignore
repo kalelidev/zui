@@ -11,6 +11,7 @@ docs/*
 !docs/PROJECT.md
 !docs/ARCHITECTURE.md
 !docs/BENCHMARKS.md
+!docs/UPGRADING.md
 
 # Editor / OS
 *.swp
