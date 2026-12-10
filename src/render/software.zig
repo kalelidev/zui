@@ -39,6 +39,11 @@ pub const max_dimension: u32 = 16384;
 /// against oversized frames even when `max_dimension` alone would not.
 pub const max_bytes: usize = 256 * 1024 * 1024;
 
+/// Depth of the clip stack reserved at `init`. `layout.zig` accepts node
+/// depths 0..`MAX_DEPTH` (255), i.e. at most 256 nested clips; reserving them
+/// all keeps `paint` allocation-free on every frame.
+pub const max_clip_depth: usize = 256;
+
 pub const Renderer = struct {
     gpa: std.mem.Allocator,
     width: u32 = 0,
@@ -53,7 +58,9 @@ pub const Renderer = struct {
         var renderer = Renderer{ .gpa = gpa };
         errdefer renderer.deinit();
         try renderer.resize(initial_size);
-        try renderer.clip_stack.ensureTotalCapacity(gpa, 32);
+        // The clip stack is reserved up front for the deepest supported tree so
+        // that painting never touches the allocator (see `max_clip_depth`).
+        try renderer.clip_stack.ensureTotalCapacity(gpa, max_clip_depth);
         return renderer;
     }
 
@@ -77,14 +84,16 @@ pub const Renderer = struct {
 
     /// Pushes a clip rectangle onto the stack. The effective clip becomes the
     /// intersection of the new rectangle with the current clip (or the
-    /// framebuffer if the stack was empty). Returns false if the resulting clip
-    /// is empty.
+    /// framebuffer if the stack was empty). Returns false when the effective
+    /// clip is empty — the empty intersection is still pushed, so nodes nested
+    /// inside stay clipped away instead of falling back to an ancestor's clip.
+    /// The push itself never allocates: `init` reserves `max_clip_depth`
+    /// entries, which covers every tree `layout.zig` accepts.
     pub fn pushClip(renderer: *Renderer, clip_rect: Rect) bool {
         const current = renderer.currentClip();
         const intersected = current.intersect(clip_rect);
-        if (intersected.isEmpty()) return false;
         renderer.clip_stack.append(renderer.gpa, intersected) catch return false;
-        return true;
+        return !intersected.isEmpty();
     }
 
     /// Pops the top clip rectangle from the stack.
@@ -959,16 +968,31 @@ test "popClip restores previous clip" {
     try std.testing.expect(Color.eql(Color.black, renderer.getPixel(0, 0)));
 }
 
-test "empty clip returns false and does not push" {
+test "empty clip returns false and still clips nested drawing to nothing" {
     var renderer = try Renderer.init(std.testing.allocator, Size.init(10, 10));
     defer renderer.deinit();
     renderer.clear(Color.black);
 
+    // The effective clip is empty. `pushClip` reports it, and the empty
+    // intersection is pushed so anything drawn inside produces nothing —
+    // without the push, nested nodes would fall back to an ancestor's clip and
+    // paint outside the collapsed region.
     try std.testing.expect(!renderer.pushClip(Rect.init(0, 0, 0, 0)));
     renderer.fillRect(Rect.init(0, 0, 10, 10), Color.white);
+    try std.testing.expect(Color.eql(Color.black, renderer.getPixel(5, 5)));
 
-    // Whole framebuffer should be white
+    renderer.popClip();
+    renderer.fillRect(Rect.init(0, 0, 10, 10), Color.white);
     try std.testing.expect(Color.eql(Color.white, renderer.getPixel(5, 5)));
+}
+
+test "the clip stack is reserved for the deepest supported tree" {
+    var renderer = try Renderer.init(std.testing.allocator, Size.init(10, 10));
+    defer renderer.deinit();
+
+    // Painting must not allocate: the reserve has to cover every depth that
+    // `layout.zig` accepts (depths 0..255, one clip each).
+    try std.testing.expect(renderer.clip_stack.capacity >= max_clip_depth);
 }
 
 test "drawText respects clip stack" {

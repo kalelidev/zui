@@ -11,6 +11,14 @@
 //! Ownership: events are plain values. Callbacks are borrowed function pointers
 //! plus an opaque context pointer owned by the application; the framework never
 //! takes ownership of the context and never frees it.
+//!
+//! Rebuild safety: dispatch state may span several events while the application
+//! rebuilds its node storage in between (one frame per event). Node pointers
+//! held across events are therefore *re-validated against the current model*
+//! before they are dereferenced or clicked: the press fingerprint (key and
+//! kind) and the scroll state identity must still match, or the interaction is
+//! cancelled. A click can never reach a component that merely inherited the
+//! storage slot of the one that was pressed.
 
 const std = @import("std");
 const geometry = @import("geometry.zig");
@@ -167,7 +175,19 @@ pub const State = struct {
     /// The node that received the last pointer-down, i.e. the click target.
     /// Tracked as the node itself: keys may repeat or be absent, and a click
     /// must reach exactly what was pressed.
+    ///
+    /// The pointer is only a re-location handle: before it is trusted, its key
+    /// and kind must still match `pressed_key`/`pressed_kind`, which are
+    /// captured here at press time. Node storage is caller-owned and may be
+    /// rebuilt or reused between events, so without the fingerprint a release
+    /// could click whatever component now occupies the slot.
     pressed: ?*const Node = null,
+    /// Key of `pressed`, captured when the press started. Cleared together with
+    /// `pressed`. `interaction()` reports this value instead of reading the
+    /// node, so the summary stays safe after the tree has been rebuilt.
+    pressed_key: ?component.Key = null,
+    /// Kind of `pressed`, captured when the press started.
+    pressed_kind: PressedKind = .other,
     /// Whether the window currently has keyboard focus.
     focused: bool = true,
     /// Scroll drag in progress, if any.
@@ -176,14 +196,28 @@ pub const State = struct {
     pub const empty: State = .{};
 
     /// The hover/press summary components use for visual feedback. The pressed
-    /// node contributes its key; nodes without a key never show feedback.
+    /// key is the one captured at press time; nodes without a key never show
+    /// feedback. The summary never touches the pressed node, so it is safe to
+    /// call after the application has rebuilt or freed its node storage.
     pub fn interaction(state: State) Interaction {
         return .{
             .hovered = state.hovered,
-            .pressed = if (state.pressed) |node| node.key else null,
+            .pressed = state.pressed_key,
         };
     }
 };
+
+/// Coarse classification of a node, used to detect that a storage slot was
+/// reused for a different sort of component between press and release.
+const PressedKind = enum { button, text_field, other };
+
+fn pressedKindOf(node: *const Node) PressedKind {
+    return switch (node.kind) {
+        .button => .button,
+        .text_field => .text_field,
+        else => .other,
+    };
+}
 
 /// Visual interaction summary for rendering: which key is hovered and which is
 /// pressed. Dispatch maintains it (`State.interaction`); the application hands
@@ -197,6 +231,11 @@ pub const Interaction = struct {
 };
 
 /// An in-progress pointer drag that scrolls a `scroll` node.
+///
+/// `node` and `state` are re-validated before every scroll step: the node must
+/// still be a `scroll` in the current model with the same borrowed state, or
+/// the drag is cancelled. An ordinary frame rebuild that writes the same
+/// component into the same storage keeps the drag alive.
 pub const DragScroll = struct {
     /// The scroll node being dragged. Used to re-locate its placement after a
     /// redraw invalidates the previous model.
@@ -230,6 +269,8 @@ pub fn dispatch(state: *State, model: Model, event: Event) Outcome {
                 // complete after the pointer left the window, and an in-progress
                 // scroll drag with it.
                 state.pressed = null;
+                state.pressed_key = null;
+                state.pressed_kind = .other;
                 state.drag_scroll = null;
             }
         },
@@ -240,7 +281,13 @@ pub fn dispatch(state: *State, model: Model, event: Event) Outcome {
             if (state.drag_scroll) |*drag| {
                 const delta = drag.last_y - moved.position.y;
                 drag.last_y = moved.position.y;
-                if (applyScroll(model, drag.node, drag.state, delta)) outcome.needs_redraw = true;
+                if (applyScroll(model, drag.node, drag.state, delta)) |changed| {
+                    if (changed) outcome.needs_redraw = true;
+                } else {
+                    // The dragged node was removed or its slot now belongs to a
+                    // different component: the drag cannot continue safely.
+                    state.drag_scroll = null;
+                }
             }
             const hit = hitTest(model, moved.position);
             const new_hovered = if (hit) |h| h.key else null;
@@ -255,6 +302,8 @@ pub fn dispatch(state: *State, model: Model, event: Event) Outcome {
         .pointer_down => |down| {
             const hit = hitTest(model, down.position);
             state.pressed = if (hit) |h| h.node else null;
+            state.pressed_key = if (hit) |h| h.key else null;
+            state.pressed_kind = if (hit) |h| pressedKindOf(h.node) else .other;
 
             // Clicking a text field gives it keyboard focus and puts the cursor
             // on the clicked cell; clicking anywhere else drops field focus.
@@ -293,23 +342,34 @@ pub fn dispatch(state: *State, model: Model, event: Event) Outcome {
             // node, matching every desktop toolkit. The node itself is the
             // target, so duplicate or missing keys cannot route a click to the
             // wrong button. A release outside every node cancels the press.
+            //
+            // The release target must also still be the component that was
+            // pressed: `released.node == pressed_node` proves the node is in the
+            // current model (hit results come from it), and the key and kind
+            // fingerprint rejects storage slots reused by another component
+            // while the button was held.
             if (state.pressed) |pressed_node| {
                 if (hit) |released| {
-                    if (released.node == pressed_node) {
+                    const unchanged = released.node == pressed_node and
+                        pressedKindOf(pressed_node) == state.pressed_kind and
+                        (if (state.pressed_key) |pk| component.Key.eql(pressed_node.key, pk) else false);
+                    if (unchanged) {
                         if (invokeClick(pressed_node)) outcome.needs_redraw = true;
                     }
                 }
                 outcome.needs_redraw = true;
             }
             state.pressed = null;
+            state.pressed_key = null;
+            state.pressed_kind = .other;
             state.drag_scroll = null;
         },
 
         .pointer_scrolled => |scrolled| {
             if (scrollAt(model, scrolled.position)) |scroll_item| {
                 const delta = scrolled.delta_y * wheel_step_px;
-                if (applyScroll(model, scroll_item.node, scroll_item.node.kind.scroll.state, delta)) {
-                    outcome.needs_redraw = true;
+                if (applyScroll(model, scroll_item.node, scroll_item.node.kind.scroll.state, delta)) |changed| {
+                    if (changed) outcome.needs_redraw = true;
                 }
             }
         },
@@ -362,10 +422,18 @@ fn scrollAt(model: Model, position: Point) ?Placed {
 }
 
 /// Scrolls the `scroll` node behind `node` by `delta` pixels, clamped to its
-/// content. Returns true when the offset changed.
-fn applyScroll(model: Model, node: *const Node, scroll_state: *component.ScrollState, delta: f32) bool {
-    const item = model.find(node) orelse return false;
-    const child = node.kind.scroll.child orelse return false;
+/// content. Returns `true`/`false` for "offset changed"/"nothing happened" and
+/// `null` when `node` is no longer the same `scroll` node that borrowed
+/// `scroll_state` (removed from the model, or its slot reused by another
+/// component), in which case the caller must stop using it.
+fn applyScroll(model: Model, node: *const Node, scroll_state: *component.ScrollState, delta: f32) ?bool {
+    const item = model.find(node) orelse return null;
+    // `find` matched by address; verify the slot still holds a scroll node that
+    // borrows the same state before reading its payload.
+    if (node.kind != .scroll) return null;
+    const scroll = node.kind.scroll;
+    if (scroll.state != scroll_state) return null;
+    const child = scroll.child orelse return false;
     const child_placed = model.find(child) orelse return false;
     return scroll_state.scrollBy(delta, child_placed.rect.height, item.content.height);
 }
@@ -1060,4 +1128,190 @@ test "a button without a key can be clicked" {
     _ = dispatch(&state, model, .{ .pointer_up = .{ .position = Point.init(10, 10), .button = .left } });
 
     try std.testing.expectEqual(@as(usize, 1), counter.calls);
+}
+
+// ---------------------------------------------------------------------------
+// Rebuild safety: node storage is caller-owned and may be rebuilt or reused
+// between events. Held pointers must be re-validated, never trusted blindly.
+// ---------------------------------------------------------------------------
+
+test "a press followed by a rebuild onto a different button does not click" {
+    const Counter = struct {
+        calls: usize = 0,
+        fn onClick(context: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.calls += 1;
+        }
+    };
+    var first = Counter{};
+    var second = Counter{};
+
+    var slot: Node = undefined;
+    var engine = layout_mod.Engine.init(std.testing.allocator, .{});
+    defer engine.deinit();
+
+    // Frame 1: the slot holds button A (key 1).
+    const a = component.Button.node(&slot, component.Key.init(1), component.Modifier.none.withSize(40, 20), "A", Counter.onClick, &first);
+    const model1 = try engine.layout(a, Size.init(100, 40));
+
+    var state = State.empty;
+    _ = dispatch(&state, model1, .{ .pointer_down = .{ .position = Point.init(10, 10), .button = .left } });
+
+    // Frame 2: the same storage now holds button B (key 2) with its own handler.
+    const b = component.Button.node(&slot, component.Key.init(2), component.Modifier.none.withSize(40, 20), "B", Counter.onClick, &second);
+    const model2 = try engine.layout(b, Size.init(100, 40));
+
+    // Releasing over the slot must not click: the pressed component is gone and
+    // B never received a press of its own.
+    _ = dispatch(&state, model2, .{ .pointer_up = .{ .position = Point.init(10, 10), .button = .left } });
+
+    try std.testing.expectEqual(@as(usize, 0), first.calls);
+    try std.testing.expectEqual(@as(usize, 0), second.calls);
+    try std.testing.expect(state.pressed == null);
+    try std.testing.expect(state.pressed_key == null);
+}
+
+test "a slot reused by another kind of component neither clicks nor scrolls" {
+    const Counter = struct {
+        calls: usize = 0,
+        fn onClick(context: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.calls += 1;
+        }
+    };
+    var counter = Counter{};
+
+    var slot: Node = undefined;
+    var child_storage: Node = undefined;
+    var scroll_state = component.ScrollState{};
+    var engine = layout_mod.Engine.init(std.testing.allocator, .{});
+    defer engine.deinit();
+
+    // Frame 1: the slot holds a scroll viewport over a tall spacer.
+    const child = component.Spacer.node(&child_storage, component.Key.init(1), Size.init(100, 200));
+    const scroll_node = component.Scroll.node(&slot, component.Key.init(2), component.Modifier.none.withSize(100, 50), &scroll_state, child);
+    const model1 = try engine.layout(scroll_node, Size.init(100, 50));
+
+    var state = State.empty;
+    // Press on the inert spacer inside the viewport: this starts a scroll drag
+    // and presses the scroll slot.
+    _ = dispatch(&state, model1, .{ .pointer_down = .{ .position = Point.init(50, 30), .button = .left } });
+    try std.testing.expect(state.drag_scroll != null);
+
+    // Frame 2: the same slot now holds a button with the same key.
+    const button = component.Button.node(&slot, component.Key.init(2), component.Modifier.none.withSize(100, 50), "OK", Counter.onClick, &counter);
+    const model2 = try engine.layout(button, Size.init(100, 50));
+
+    // The drag must stop instead of scrolling through the wrong node...
+    _ = dispatch(&state, model2, .{ .pointer_moved = .{ .position = Point.init(50, 10) } });
+    try std.testing.expect(state.drag_scroll == null);
+    try std.testing.expectEqual(@as(f32, 0), scroll_state.offset);
+
+    // ...and the release must not click the button that was never pressed.
+    _ = dispatch(&state, model2, .{ .pointer_up = .{ .position = Point.init(50, 10), .button = .left } });
+    try std.testing.expectEqual(@as(usize, 0), counter.calls);
+}
+
+test "the pressed summary keeps the press-time key after a rebuild" {
+    var slot: Node = undefined;
+    var engine = layout_mod.Engine.init(std.testing.allocator, .{});
+    defer engine.deinit();
+
+    const first = component.Button.node(&slot, component.Key.init(5), component.Modifier.none.withSize(40, 20), "A", null, null);
+    const model1 = try engine.layout(first, Size.init(100, 40));
+
+    var state = State.empty;
+    _ = dispatch(&state, model1, .{ .pointer_down = .{ .position = Point.init(10, 10), .button = .left } });
+
+    // The tree is rebuilt while the button is held: the slot now belongs to a
+    // component with a different key. The summary still reports what the
+    // pointer actually pressed and never reads the rebuilt node.
+    const second = component.Button.node(&slot, component.Key.init(9), component.Modifier.none.withSize(40, 20), "B", null, null);
+    _ = try engine.layout(second, Size.init(100, 40));
+
+    const summary = state.interaction();
+    try std.testing.expect(summary.pressed != null);
+    try std.testing.expect(component.Key.eql(summary.pressed.?, component.Key.init(5)));
+}
+
+test "a scroll drag is cancelled when the scrolled node disappears" {
+    var child_storage: Node = undefined;
+    var slot: Node = undefined;
+    var scroll_state = component.ScrollState{};
+    var engine = layout_mod.Engine.init(std.testing.allocator, .{});
+    defer engine.deinit();
+
+    const child = component.Spacer.node(&child_storage, component.Key.init(1), Size.init(100, 200));
+    const scroll_node = component.Scroll.node(&slot, component.Key.init(2), component.Modifier.none.withSize(100, 50), &scroll_state, child);
+    const model1 = try engine.layout(scroll_node, Size.init(100, 50));
+
+    var state = State.empty;
+    _ = dispatch(&state, model1, .{ .pointer_down = .{ .position = Point.init(50, 30), .button = .left } });
+    try std.testing.expect(state.drag_scroll != null);
+
+    // The scroll node is gone from the next frame entirely.
+    var other_storage: Node = undefined;
+    const other = component.Spacer.node(&other_storage, component.Key.init(3), Size.init(100, 50));
+    const model2 = try engine.layout(other, Size.init(100, 50));
+
+    _ = dispatch(&state, model2, .{ .pointer_moved = .{ .position = Point.init(50, 10) } });
+    try std.testing.expect(state.drag_scroll == null);
+    try std.testing.expectEqual(@as(f32, 0), scroll_state.offset);
+}
+
+test "a scroll drag does not move a different scroll state when the slot is reused" {
+    var child_a: Node = undefined;
+    var child_b: Node = undefined;
+    var slot: Node = undefined;
+    var state_a = component.ScrollState{};
+    var state_b = component.ScrollState{};
+    var engine = layout_mod.Engine.init(std.testing.allocator, .{});
+    defer engine.deinit();
+
+    // Frame 1: the slot is a scroll node borrowing state_a.
+    const a_child = component.Spacer.node(&child_a, component.Key.init(1), Size.init(100, 200));
+    const a_node = component.Scroll.node(&slot, component.Key.init(2), component.Modifier.none.withSize(100, 50), &state_a, a_child);
+    const model1 = try engine.layout(a_node, Size.init(100, 50));
+
+    var state = State.empty;
+    _ = dispatch(&state, model1, .{ .pointer_down = .{ .position = Point.init(50, 30), .button = .left } });
+    try std.testing.expect(state.drag_scroll != null);
+
+    // Frame 2: the same slot, key and kind, but a different borrowed state.
+    const b_child = component.Spacer.node(&child_b, component.Key.init(1), Size.init(100, 200));
+    const b_node = component.Scroll.node(&slot, component.Key.init(2), component.Modifier.none.withSize(100, 50), &state_b, b_child);
+    const model2 = try engine.layout(b_node, Size.init(100, 50));
+
+    // The drag captured state_a; scrolling either state would be wrong.
+    _ = dispatch(&state, model2, .{ .pointer_moved = .{ .position = Point.init(50, 10) } });
+    try std.testing.expect(state.drag_scroll == null);
+    try std.testing.expectEqual(@as(f32, 0), state_a.offset);
+    try std.testing.expectEqual(@as(f32, 0), state_b.offset);
+}
+
+test "a scroll drag survives an ordinary frame rebuild" {
+    var child_storage: Node = undefined;
+    var slot: Node = undefined;
+    var scroll_state = component.ScrollState{};
+    var engine = layout_mod.Engine.init(std.testing.allocator, .{});
+    defer engine.deinit();
+
+    const child = component.Spacer.node(&child_storage, component.Key.init(1), Size.init(100, 200));
+    const scroll_node = component.Scroll.node(&slot, component.Key.init(2), component.Modifier.none.withSize(100, 50), &scroll_state, child);
+    const model1 = try engine.layout(scroll_node, Size.init(100, 50));
+
+    var state = State.empty;
+    _ = dispatch(&state, model1, .{ .pointer_down = .{ .position = Point.init(50, 30), .button = .left } });
+
+    // The application rebuilds the same component into the same storage (one
+    // frame per event). The drag re-locates the node in the new model and
+    // continues against the same borrowed state.
+    const rebuilt_child = component.Spacer.node(&child_storage, component.Key.init(1), Size.init(100, 200));
+    const rebuilt = component.Scroll.node(&slot, component.Key.init(2), component.Modifier.none.withSize(100, 50), &scroll_state, rebuilt_child);
+    const model2 = try engine.layout(rebuilt, Size.init(100, 50));
+
+    const moved = dispatch(&state, model2, .{ .pointer_moved = .{ .position = Point.init(50, 10) } });
+    try std.testing.expect(moved.needs_redraw);
+    try std.testing.expectEqual(@as(f32, 20), scroll_state.offset);
+    try std.testing.expect(state.drag_scroll != null);
 }

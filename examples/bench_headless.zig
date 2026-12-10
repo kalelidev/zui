@@ -47,6 +47,15 @@ const Workload = struct {
     /// One text node per row; empty for the single-text workloads.
     rows: []Node = &.{},
     row_children: []*const Node = &.{},
+    /// `form`: one borrowed `TextFieldState` per field, each owning a
+    /// `row_text` slice. Lives here so the nodes only borrow it.
+    field_states: []zui.TextFieldState = &.{},
+    /// `scroll`: scroll position of the viewport, borrowed by the scroll node.
+    scroll_state: zui.ScrollState = .{},
+    /// `scroll`: the viewport node wrapping the rows column.
+    scroll_node: Node = undefined,
+    /// `nested`: the chain of nested padded boxes.
+    nested_nodes: []Node = &.{},
     /// Child list of the reference column. Owned here rather than a temporary:
     /// the layout engine dereferences it on every later frame.
     ref_children: [1]*const Node = undefined,
@@ -63,12 +72,20 @@ const Workload = struct {
         text,
         /// The exact tree `examples/benchmark.zig` measures: Box > Column > Button.
         reference,
+        /// A column of single-line text fields (input components).
+        form,
+        /// A scroll viewport over the rows column.
+        scroll,
+        /// A deep chain of nested padded boxes around one text node.
+        nested,
     };
 
     fn deinit(workload: *Workload, gpa: std.mem.Allocator) void {
         if (workload.rows.len > 0) gpa.free(workload.rows);
         if (workload.row_children.len > 0) gpa.free(workload.row_children);
         if (workload.row_text.len > 0) gpa.free(workload.row_text);
+        if (workload.field_states.len > 0) gpa.free(workload.field_states);
+        if (workload.nested_nodes.len > 0) gpa.free(workload.nested_nodes);
         workload.* = .{
             .label = workload.label,
             .description = workload.description,
@@ -107,6 +124,41 @@ const Workload = struct {
             .text_color = Color.fromRgb(0x212121),
             .shape = .reference,
         };
+    }
+
+    /// A column of `count` single-line text fields, each pre-filled with row
+    /// text and holding its own `TextFieldState` for the whole run.
+    fn initForm(gpa: std.mem.Allocator, label: []const u8, description: []const u8, count: usize) !Workload {
+        var workload = try initRows(gpa, label, description, count);
+        errdefer workload.deinit(gpa);
+        workload.shape = .form;
+        workload.field_states = try gpa.alloc(zui.TextFieldState, count);
+        for (workload.field_states, 0..) |*state, index| {
+            state.* = zui.TextFieldState.init(workload.row_text[index * ROW_TEXT_LEN ..][0..ROW_TEXT_LEN]);
+        }
+        return workload;
+    }
+
+    /// A scroll viewport over `rows` text rows, starting mid-content so each
+    /// frame pays for partially visible rows and clipping.
+    fn initScroll(gpa: std.mem.Allocator, label: []const u8, description: []const u8, rows: usize) !Workload {
+        var workload = try initRows(gpa, label, description, rows);
+        workload.shape = .scroll;
+        workload.scroll_state = .{ .offset = 200 };
+        return workload;
+    }
+
+    /// `depth` nested padded boxes around one text node.
+    fn initNested(gpa: std.mem.Allocator, label: []const u8, description: []const u8, depth: usize) !Workload {
+        var workload = Workload{
+            .label = label,
+            .description = description,
+            .text_color = Color.fromRgb(0x212121),
+            .shape = .nested,
+        };
+        errdefer workload.deinit(gpa);
+        workload.nested_nodes = try gpa.alloc(Node, depth);
+        return workload;
     }
 
     fn layoutRoot(workload: *Workload) *const Node {
@@ -158,16 +210,59 @@ const Workload = struct {
         }
 
         var content: *const Node = undefined;
-        if (workload.row_count > 0) {
+        if (workload.shape == .nested) {
+            // A chain of nested padded boxes, rebuilt in place on each frame.
+            // The innermost node is a text row.
+            var nested_index: usize = workload.nested_nodes.len;
+            var next: ?*const Node = null;
+            while (nested_index > 0) {
+                nested_index -= 1;
+                if (next == null) {
+                    workload.nested_nodes[nested_index] = zui.Text.node(
+                        &workload.nested_nodes[nested_index],
+                        zui.Key.init(nested_index + 1),
+                        Modifier.none.withSize(100, ROW_HEIGHT),
+                        .{ .text = "Row 0", .style = .{ .size = 14, .color = workload.text_color } },
+                    ).*;
+                } else {
+                    const side: f32 = WIDTH - 2 * 24 - @as(f32, @floatFromInt(nested_index * 2));
+                    workload.nested_nodes[nested_index] = zui.Box.node(
+                        &workload.nested_nodes[nested_index],
+                        zui.Key.init(nested_index + 1),
+                        Modifier.none.withSize(side, side).withPadding(EdgeInsets.all(1)),
+                        next,
+                        .center,
+                        .center,
+                    ).*;
+                }
+                next = &workload.nested_nodes[nested_index];
+            }
+            content = next.?;
+        } else if (workload.row_count > 0) {
             var index: usize = 0;
             while (index < workload.row_count) : (index += 1) {
                 const text = writeRowText(workload.row_text[index * ROW_TEXT_LEN ..][0..ROW_TEXT_LEN], index);
-                workload.rows[index] = zui.Text.node(
-                    &workload.rows[index],
-                    zui.Key.init(index + 1),
-                    Modifier.none.withSize(WIDTH - 2 * 24, ROW_HEIGHT),
-                    .{ .text = text, .style = .{ .size = 14, .color = workload.text_color } },
-                ).*;
+                if (workload.shape == .form) {
+                    const field_state = &workload.field_states[index];
+                    // The rows are rewritten every frame; the states keep their
+                    // contents, they only refresh the pre-filled row text.
+                    field_state.len = text.len;
+                    field_state.cursor = text.len;
+                    workload.rows[index] = zui.TextField.node(
+                        &workload.rows[index],
+                        zui.Key.init(index + 1),
+                        Modifier.none.withSize(WIDTH - 2 * 24, ROW_HEIGHT),
+                        field_state,
+                        .{ .size = 14, .color = workload.text_color },
+                    ).*;
+                } else {
+                    workload.rows[index] = zui.Text.node(
+                        &workload.rows[index],
+                        zui.Key.init(index + 1),
+                        Modifier.none.withSize(WIDTH - 2 * 24, ROW_HEIGHT),
+                        .{ .text = text, .style = .{ .size = 14, .color = workload.text_color } },
+                    ).*;
+                }
                 workload.row_children[index] = &workload.rows[index];
             }
 
@@ -180,7 +275,18 @@ const Workload = struct {
                 .start,
                 .start,
             ).*;
-            content = &workload.column;
+            if (workload.shape == .scroll) {
+                workload.scroll_node = zui.Scroll.node(
+                    &workload.scroll_node,
+                    zui.Key.init(2),
+                    Modifier.none.withSize(WIDTH - 2 * 24, HEIGHT - 2 * 24),
+                    &workload.scroll_state,
+                    &workload.column,
+                ).*;
+                content = &workload.scroll_node;
+            } else {
+                content = &workload.column;
+            }
         } else {
             workload.column = zui.Text.node(
                 &workload.column,
@@ -247,7 +353,7 @@ pub fn main(init: std.process.Init) !void {
 
     printHeader();
 
-    var results: [5]Result = undefined;
+    var results: [8]Result = undefined;
     var count: usize = 0;
 
     // First: the same tree the windowed harness measures, so the two numbers are
@@ -277,6 +383,22 @@ pub fn main(init: std.process.Init) !void {
     translucent.translucent = true;
     translucent.text_color = Color.fromRgb(0x2196F3).withAlpha(128);
     results[count] = try measure(io, &app, &translucent, ITERATIONS, WARMUP);
+    count += 1;
+
+    // The components Phase 2 added: input, scrolling and deep nesting.
+    var form = try Workload.initForm(gpa, "form", "Column of 8 text fields", 8);
+    defer form.deinit(gpa);
+    results[count] = try measure(io, &app, &form, ITERATIONS, WARMUP);
+    count += 1;
+
+    var scroll = try Workload.initScroll(gpa, "scroll", "Scroll viewport over 100 rows", 100);
+    defer scroll.deinit(gpa);
+    results[count] = try measure(io, &app, &scroll, ITERATIONS, WARMUP);
+    count += 1;
+
+    var nested = try Workload.initNested(gpa, "nested", "40 nested boxes around text", 40);
+    defer nested.deinit(gpa);
+    results[count] = try measure(io, &app, &nested, ITERATIONS, WARMUP);
     count += 1;
 
     printResults(results[0..count]);

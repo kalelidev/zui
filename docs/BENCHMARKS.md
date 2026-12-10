@@ -205,7 +205,48 @@ Two caveats on the workload mix:
 - The headless path never calls `present`, so these numbers exclude the X11
   shared-memory upload (1.84 ms mean on the reference machine, see above).
 
-## Startup latency
+## Phase 2 components (2026-12-10)
+
+`bench_headless.zig` gained three workloads covering the components Phase 2
+added: text input, scrolling and deep nesting. Same protocol: 100 frames after
+5 warm-up frames, node rebuild inside the measured region, `ReleaseFast`,
+Zig 0.17.1, the reference machine above.
+
+| Workload | Description | p50 (ms) | p95 (ms) | Mean (ms) | Verdict vs 4 ms |
+| --- | --- | --- | --- | --- | --- |
+| reference | Box > Column > Button (benchmark.zig tree) | 1.14 | 3.03 | 1.37 | PASS |
+| 100 rows | Column of 100 text rows | 1.31 | 4.79 | 1.75 | PASS |
+| 1000 rows | Column of 1000 text rows | 1.51 | 2.63 | 1.67 | PASS |
+| long text | One text node, ~230 characters | 0.94 | 1.87 | 1.03 | PASS |
+| translucent | Translucent box over the framebuffer | 2.46 | 3.34 | 2.59 | PASS |
+| form | Column of 8 text fields | 0.98 | 1.35 | 1.05 | PASS |
+| scroll | Scroll viewport over 100 rows | 1.17 | 1.94 | 1.25 | PASS |
+| nested | 40 nested boxes around text | 1.09 | 3.94 | 1.55 | PASS |
+
+8/8 workloads inside budget. The run was made with background load (the
+machine had not been rebooted); a freshly booted re-measurement is welcome but
+not required for the verdict.
+
+What the three new rows cover:
+
+- `form` — 8 `TextField` nodes with borrowed `TextFieldState`s: measurement of
+  live input text plus field painting, i.e. the input path of a small form.
+- `scroll` — a `Scroll` viewport over a 2196 px column at offset 200, so every
+  frame pays for partially visible rows, offset clamping and clip
+  intersection.
+- `nested` — 40 nested padded boxes (deeper than the renderer's former 32-entry
+  clip reserve) around one text node. Since the clip stack is reserved for the
+  maximum supported tree depth at `Renderer.init`, painting allocates nothing;
+  this workload exercises that deep path every frame.
+
+### Load noise on this hardware
+
+The same binary on the same machine reported `1000 rows` at 6.17 ms p50 with
+cpu-heavy background processes and 1.51 ms on a quiet system; `nested` max
+swings between 4 and 10 ms the same way. The variance is scheduler preemption,
+not framework cost — see "Variance on this machine" above. Record the system
+load next to any measurement.
+
 ## Startup latency
 
 Time from process start to the window being mapped and visible, `ReleaseFast`,
@@ -251,7 +292,7 @@ and is small relative to the shared-memory copy itself.
 ## Reproducing
 
 ```bash
-zig build test --summary all          # 178 tests
+zig build test --summary all          # full suite
 zig build                             # 9 binaries in zig-out/bin
 
 # Release numbers

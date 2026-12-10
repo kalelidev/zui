@@ -151,8 +151,32 @@ changed shape. Review the diff instead of committing it blindly: opcodes,
 `extern struct` field order and event layouts are ABI, and a mismatch produces
 memory corruption rather than a compile error.
 
-## Known gap
+## Checking for drift
 
-There is no automated check that compares the pinned versions against the
-installed ones. Until `docs/ROADMAP.md` records that task as complete, this
-document is a manual procedure and depends on someone remembering to run it.
+`tools/check-bindings.sh` compares the pinned versions against the installed
+libraries and reports any drift instead of failing silently (Decision 019):
+
+```bash
+zig build check-bindings    # full table; exits 1 on any mismatch
+zig build test              # runs it in --warn mode: silent when everything matches
+```
+
+How it works:
+
+- The SDL3 version is read from the `SDL_*_VERSION` markers inside the committed
+  `src/platform/sdl3/sdl3.zig`, so the binding itself is the source of truth.
+- The xcb libraries carry no version markers in their translations and are
+  compared against the pinned table inside the script — keep it in sync with
+  the table in this document (the script cross-checks its own SDL3 value
+  against the binding markers and reports the table itself as `STALE` when the
+  two disagree).
+- Versions are read from `pkg-config --modversion`. When `pkg-config` is
+  missing, the check reports that it was skipped.
+- The `--warn` mode hooked into `zig build test` prints only problem lines and
+  never fails the suite, so a system library upgrade surfaces at the next test
+  run without breaking unrelated work. `zig build check-bindings` is the
+  strict form for release checks and CI.
+
+A `STALE` or `MISSING` line means the committed translation no longer matches
+the system. Follow the regeneration procedure above, then update the pinned
+table in both this document and the script.

@@ -64,6 +64,21 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_platform_tests.step);
 
     // ------------------------------------------------------------------
+    // Check de bindings (Decision 019): compara las versiones pineadas de
+    // los bindings SDL3/xcb contra las libs instaladas del sistema, para
+    // que un `zig translate-c` viejo se reporte en vez de fallar en
+    // silencio. `zig build test` solo avisa (--warn, nunca falla);
+    // `zig build check-bindings` es estricto y sale con código 1 si hay
+    // diferencia de versiones. Ver docs/UPGRADING.md.
+    // ------------------------------------------------------------------
+    const bindings_warn = b.addSystemCommand(&.{ "sh", "tools/check-bindings.sh", "--warn" });
+    test_step.dependOn(&bindings_warn.step);
+
+    const bindings_check = b.addSystemCommand(&.{ "sh", "tools/check-bindings.sh" });
+    b.step("check-bindings", "Compare the pinned SDL3/xcb bindings against the installed libraries")
+        .dependOn(&bindings_check.step);
+
+    // ------------------------------------------------------------------
     // Ejemplo sin display: `zui-image` escribe un PPM
     // ------------------------------------------------------------------
     const image_exe = b.addExecutable(.{

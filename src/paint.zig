@@ -50,9 +50,14 @@ fn paintNode(item: layout.Placed, renderer: *Renderer, theme: Theme, interaction
         renderer.popClip();
     }
 
-    // Background and border come first: they belong to the border box, not to
-    // the content box. They are drawn before the content clip is pushed so
-    // padding and borders are never clipped.
+    // Background, button surface and border come first: they belong to the
+    // border box, not to the content box. They are drawn before the content
+    // clip is pushed so padding and borders are never clipped.
+    // The button surface is the button's default background; an explicit
+    // `modifier.background` is drawn after it and therefore wins.
+    if (node.kind == .button) {
+        renderer.fillRect(item.rect, buttonSurface(node, theme, interaction));
+    }
     if (node.modifier.background) |background| {
         renderer.fillRect(item.rect, background);
     }
@@ -62,8 +67,9 @@ fn paintNode(item: layout.Placed, renderer: *Renderer, theme: Theme, interaction
     }
 
     // Push the content clip so children and text are clipped to the content
-    // box. A zero-sized content box produces no clip; children fall back to
-    // the parent's clip (or the framebuffer if there is none).
+    // box. A collapsed content box pushes an empty clip, so its own content
+    // and its children draw nothing — consistent with `hitTest`, which cannot
+    // target nodes whose `item.clip` is empty.
     _ = renderer.pushClip(item.content);
 
     switch (node.kind) {
@@ -81,19 +87,9 @@ fn paintNode(item: layout.Placed, renderer: *Renderer, theme: Theme, interaction
             paintTextField(renderer, item.content, field, theme);
         },
         .button => |button| {
-            // A button paints its own surface so it is visible without the
-            // caller supplying a background modifier. The surface carries the
-            // interaction feedback: lighter under the pointer, darker while
-            // actively pressed, muted when disabled.
-            var surface = theme.palette.primary;
-            if (!button.enabled) {
-                surface = mix(surface, theme.palette.background, 0.5);
-            } else if (isPressed(interaction, node.key)) {
-                surface = mix(surface, Color.black, 0.18);
-            } else if (isHovered(interaction, node.key)) {
-                surface = mix(surface, Color.white, 0.12);
-            }
-            renderer.fillRect(item.rect, surface);
+            // The surface is painted in the border-box phase above, so it
+            // covers the whole box instead of being clipped to the content
+            // box. Only the label belongs to the content phase.
             const label_color = if (button.enabled)
                 theme.palette.on_primary
             else
@@ -121,6 +117,22 @@ fn paintNode(item: layout.Placed, renderer: *Renderer, theme: Theme, interaction
         // separate entries in the model.
         .box, .row, .column, .scroll => {},
     }
+}
+
+/// The button's surface colour: the palette primary, carrying the interaction
+/// feedback — lighter under the pointer, darker while actively pressed, muted
+/// when disabled. Painted on the border box, like any background.
+fn buttonSurface(node: *const Node, theme: Theme, interaction: Interaction) Color {
+    const button = node.kind.button;
+    var surface = theme.palette.primary;
+    if (!button.enabled) {
+        surface = mix(surface, theme.palette.background, 0.5);
+    } else if (isPressed(interaction, node.key)) {
+        surface = mix(surface, Color.black, 0.18);
+    } else if (isHovered(interaction, node.key)) {
+        surface = mix(surface, Color.white, 0.12);
+    }
+    return surface;
 }
 
 /// Paints a single-line text field: the visible window of its text plus, while
@@ -659,4 +671,123 @@ test "oversized children are clipped to the parent content box" {
     try std.testing.expect(Color.eql(Color.fromRgb(0xFF0000), renderer.getPixel(5, 5)));
     try std.testing.expect(Color.eql(Color.black, renderer.getPixel(2, 2)));
     try std.testing.expect(Color.eql(Color.black, renderer.getPixel(17, 17)));
+}
+
+test "button surface covers the whole border box including the padding ring" {
+    // The surface is a border-box decoration: with 4 px padding on a 40x24
+    // button the whole rect must be primary, not just the inner content box.
+    var storage: Node = undefined;
+    const button = component.Button.node(
+        &storage,
+        component.Key.none,
+        component.Modifier.none.withSize(40, 24).withPadding(geometry.EdgeInsets.all(4)),
+        "OK",
+        null,
+        null,
+    );
+
+    var engine = layout.Engine.init(std.testing.allocator, .{});
+    defer engine.deinit();
+    const model = try engine.layout(button, geometry.Size.init(40, 24));
+
+    var renderer = try Renderer.init(std.testing.allocator, geometry.Size.init(40, 24));
+    defer renderer.deinit();
+    renderer.clear(Color.black);
+
+    paint(model, &renderer, Theme.light, .none);
+
+    const primary = Theme.light.palette.primary;
+    // Three points inside the padding ring, which used to stay unpainted.
+    try std.testing.expect(Color.eql(primary, renderer.getPixel(1, 1)));
+    try std.testing.expect(Color.eql(primary, renderer.getPixel(38, 22)));
+    try std.testing.expect(Color.eql(primary, renderer.getPixel(1, 22)));
+}
+
+test "a collapsed content box hides its children instead of showing them unclipped" {
+    // A 20x20 box with 12 px padding: the content box is empty (20 - 24 < 0),
+    // so nothing of the 50x50 red child may show — not even outside the box,
+    // where the old fallback to the grandparent clip let it through.
+    var child_storage: Node = undefined;
+    const child = component.Box.node(
+        &child_storage,
+        component.Key.init(1),
+        component.Modifier.none.withSize(50, 50).withBackground(Color.fromRgb(0xFF0000)),
+        null,
+        .start,
+        .start,
+    );
+    var storage: Node = undefined;
+    const box = component.Box.node(
+        &storage,
+        component.Key.init(2),
+        component.Modifier.none.withSize(20, 20).withPadding(geometry.EdgeInsets.all(12)),
+        child,
+        .start,
+        .start,
+    );
+
+    var engine = layout.Engine.init(std.testing.allocator, .{});
+    defer engine.deinit();
+    const model = try engine.layout(box, geometry.Size.init(100, 100));
+
+    var renderer = try Renderer.init(std.testing.allocator, geometry.Size.init(100, 100));
+    defer renderer.deinit();
+    renderer.clear(Color.black);
+
+    paint(model, &renderer, Theme.light, .none);
+
+    // Inside the collapsed box and in the area the child would cover outside
+    // it: both stay untouched.
+    try std.testing.expect(Color.eql(Color.black, renderer.getPixel(13, 13)));
+    try std.testing.expect(Color.eql(Color.black, renderer.getPixel(20, 20)));
+}
+
+test "painting deeper than the clip reserve allocates nothing and stays clipped" {
+    // 40 nested boxes, each 2 px smaller than its parent and painted in its own
+    // shade of grey, with a 4x4 red box at the centre. Painting runs with an
+    // allocator that refuses every request: any allocation on the paint path
+    // (a growing clip stack, say) would desynchronise the clips and show up as
+    // a wrong colour.
+    const depth = 40;
+    var nodes: [depth]Node = undefined;
+    var index: usize = depth;
+    var next: ?*const Node = null;
+    while (index > 0) {
+        index -= 1;
+        const is_inner = next == null;
+        const side: f32 = @floatFromInt(100 - index * 2);
+        const modifier = if (is_inner)
+            component.Modifier.none.withSize(4, 4).withBackground(Color.fromRgb(0xFF0000))
+        else
+            component.Modifier.none
+                .withSize(side, side)
+                .withPadding(geometry.EdgeInsets.all(1))
+                .withBackground(Color.fromRgb(@intCast(0x10101 * (index + 1))));
+        const key = component.Key.init(@intCast(index));
+        _ = component.Box.node(&nodes[index], key, modifier, next, .center, .center);
+        next = &nodes[index];
+    }
+
+    var engine = layout.Engine.init(std.testing.allocator, .{});
+    defer engine.deinit();
+    const model = try engine.layout(next.?, geometry.Size.init(100, 100));
+
+    var renderer = try Renderer.init(std.testing.allocator, geometry.Size.init(100, 100));
+    defer renderer.deinit();
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    renderer.gpa = failing.allocator();
+
+    renderer.clear(Color.black);
+    paint(model, &renderer, Theme.light, .none);
+
+    // Restore a working allocator before teardown frees the framebuffer.
+    renderer.gpa = std.testing.allocator;
+
+    // The centre is the innermost red box.
+    try std.testing.expect(Color.eql(Color.fromRgb(0xFF0000), renderer.getPixel(50, 50)));
+    // (35, 35): the deepest box reaching it is box 35 (grey 0x242424). If the
+    // clip stack desynchronises, a deeper box paints over it instead.
+    try std.testing.expect(Color.eql(Color.fromRgb(0x242424), renderer.getPixel(35, 35)));
+    // (5, 5): box 5 is the deepest painter (grey 0x060606).
+    try std.testing.expect(Color.eql(Color.fromRgb(0x060606), renderer.getPixel(5, 5)));
 }
