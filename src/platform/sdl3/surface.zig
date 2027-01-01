@@ -20,8 +20,20 @@ pub const Surface = struct {
     window: ?*sdl.SDL_Window,
     renderer: ?*sdl.SDL_Renderer,
     texture: [*c]sdl.SDL_Texture,
+    /// Window size as the platform reports it. This is what `size()` returns and
+    /// therefore what the layout engine measures against.
     width: c_int,
     height: c_int,
+    /// Size the streaming texture was actually created with.
+    ///
+    /// Tracked separately from the window size on purpose. `syncSize()` updates
+    /// `width`/`height` when the window manager resizes the window, without
+    /// touching the texture, so comparing an incoming frame against
+    /// `width`/`height` would always match and the texture would never be
+    /// recreated. Uploading into a texture that does not match the frame reads
+    /// past the pixel buffer and segfaults inside SDL's upload.
+    texture_width: c_int,
+    texture_height: c_int,
 
     pub const Error = error{
         OutOfMemory,
@@ -46,6 +58,8 @@ pub const Surface = struct {
             .texture = null,
             .width = width,
             .height = height,
+            .texture_width = 0,
+            .texture_height = 0,
         };
 
         surface.window = sdl.SDL_CreateWindow(
@@ -69,6 +83,8 @@ pub const Surface = struct {
             height,
         );
         if (surface.texture == null) return error.TextureCreationFailed;
+        surface.texture_width = width;
+        surface.texture_height = height;
 
         return surface;
     }
@@ -141,9 +157,12 @@ pub const Surface = struct {
         }
         if (pixels.len < expected) return app_mod.Surface.SurfaceError.PresentFailed;
 
-        // The texture is recreated when the window size changes; keeping the
-        // check here means `resize` never has to be called by the runtime.
-        if (width != surface.width or height != surface.height) {
+        // The texture is recreated when it no longer matches the frame. The
+        // comparison is against the size the texture was created with, not
+        // against the window size: `syncSize()` updates the latter on its own,
+        // so using it here would skip the recreation after every window-manager
+        // resize and upload a frame of the wrong size.
+        if (surface.textureNeedsResize(width, height)) {
             surface.resize(width, height) catch
                 return app_mod.Surface.SurfaceError.PresentFailed;
         }
@@ -158,12 +177,21 @@ pub const Surface = struct {
         _ = sdl.SDL_RenderPresent(surface.renderer);
     }
 
+    /// True when the streaming texture does not match a frame of this size and
+    /// has to be recreated before the upload. Kept out of `present` so the
+    /// decision can be exercised without a window or a renderer.
+    fn textureNeedsResize(surface: *const Surface, width: c_int, height: c_int) bool {
+        return width != surface.texture_width or height != surface.texture_height;
+    }
+
     /// Recreates the streaming texture for a new window size.
     pub fn resize(surface: *Surface, width: c_int, height: c_int) Error!void {
         if (width <= 0 or height <= 0) return;
 
         if (surface.texture != null) sdl.SDL_DestroyTexture(surface.texture);
         surface.texture = null;
+        surface.texture_width = 0;
+        surface.texture_height = 0;
 
         surface.texture = sdl.SDL_CreateTexture(
             surface.renderer,
@@ -176,6 +204,8 @@ pub const Surface = struct {
 
         surface.width = width;
         surface.height = height;
+        surface.texture_width = width;
+        surface.texture_height = height;
     }
 
     /// Reads the size SDL currently reports for the window. Used when the window
@@ -206,6 +236,8 @@ test "size conversion keeps the logical size" {
         .texture = null,
         .width = 800,
         .height = 600,
+        .texture_width = 800,
+        .texture_height = 600,
     };
     const size_value = surface.size();
     try std.testing.expectEqual(@as(f32, 800), size_value.width);
@@ -221,12 +253,16 @@ test "resize rejects non-positive sizes without touching SDL" {
         .texture = null,
         .width = 10,
         .height = 10,
+        .texture_width = 10,
+        .texture_height = 10,
     };
     try surface.resize(0, 10);
     try surface.resize(10, -5);
     // Still the original size because both calls returned early.
     try std.testing.expectEqual(@as(c_int, 10), surface.width);
     try std.testing.expectEqual(@as(c_int, 10), surface.height);
+    try std.testing.expectEqual(@as(c_int, 10), surface.texture_width);
+    try std.testing.expectEqual(@as(c_int, 10), surface.texture_height);
 }
 
 test "vtable exposes the instance size through type erasure" {
@@ -236,10 +272,51 @@ test "vtable exposes the instance size through type erasure" {
         .texture = null,
         .width = 320,
         .height = 240,
+        .texture_width = 320,
+        .texture_height = 240,
     };
     const erased = surface.toSurface();
     const size_value = erased.size();
     try std.testing.expectEqual(@as(f32, 320), size_value.width);
     try std.testing.expectEqual(@as(f32, 240), size_value.height);
     _ = &surface;
+}
+
+test "the texture is resized when the window manager resizes the window" {
+    // Regression for a segfault on resize (2027-01-01).
+    //
+    // `syncSize()` updated `width`/`height` from `SDL_GetWindowSize` without
+    // touching the texture, and `present()` compared the incoming frame against
+    // those same fields. They therefore always matched after a window-manager
+    // resize, the texture was never recreated, and `SDL_UpdateTexture` read
+    // `texture_height` rows out of a buffer built for the new, shorter frame —
+    // a read past the end of the pixel buffer, crashing inside SDL's upload.
+    //
+    // The window size and the texture size have to be tracked independently.
+    // No SDL call happens here: only the decision is exercised.
+    var surface: Surface = .{
+        .window = null,
+        .renderer = null,
+        .texture = null,
+        .width = 640,
+        .height = 420,
+        .texture_width = 640,
+        .texture_height = 420,
+    };
+
+    // A frame that matches the texture needs no recreation.
+    try std.testing.expect(!surface.textureNeedsResize(640, 420));
+
+    // The window manager resized the window and the frame followed it. The
+    // window size now says 800x200 while the texture is still 640x420, so the
+    // texture has to be recreated before the upload.
+    surface.width = 800;
+    surface.height = 200;
+    try std.testing.expect(surface.textureNeedsResize(800, 200));
+
+    // And the reverse direction is a resize too, even though it would not have
+    // crashed: the frame would have been cropped instead.
+    surface.width = 320;
+    surface.height = 900;
+    try std.testing.expect(surface.textureNeedsResize(320, 900));
 }

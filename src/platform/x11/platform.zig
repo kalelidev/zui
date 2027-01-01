@@ -96,6 +96,9 @@ pub const Runtime = struct {
     /// client message, which produces no framework event, so without this check
     /// the loop below would call `xcb_wait_for_event` again and block forever —
     /// the window disappears and the process never exits.
+    ///
+    /// An expose does produce one (`.expose_requested`), so a repaint request
+    /// wakes this call up instead of being folded into the flag and swallowed.
     pub fn waitEvent(runtime: *Runtime) ?events_mod.Event {
         while (!runtime.should_close) {
             const native = xcb.xcb_wait_for_event(runtime.surface.connection) orelse {

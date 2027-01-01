@@ -60,7 +60,12 @@ pub fn translate(
     const code: u8 = event.response_type & 0x7f;
 
     return switch (code) {
-        @intCast(xcb.XCB_EXPOSE) => .{ .needs_redraw = true },
+        // The server wants the window painted again. Reported as a framework
+        // event, not only as a flag: `waitEvent` returns as soon as a translation
+        // produces an event, so a bare flag would set `needs_redraw` and go
+        // straight back to `xcb_wait_for_event`, leaving the window blank until
+        // some unrelated input arrived.
+        @intCast(xcb.XCB_EXPOSE) => .{ .event = .{ .expose_requested = {} }, .needs_redraw = true },
 
         @intCast(xcb.XCB_CONFIGURE_NOTIFY) => blk: {
             const configure: *const xcb.xcb_configure_notify_event_t = @ptrCast(@alignCast(event));
@@ -242,9 +247,20 @@ fn exposeEvent() xcb.xcb_generic_event_t {
     return genericOf(xcb.xcb_expose_event_t, typed);
 }
 
-test "expose asks for a redraw" {
+test "expose asks for a redraw and reaches the application" {
     const event = exposeEvent();
-    try std.testing.expect(translate(&event, null, 0, 0).needs_redraw);
+    const translation = translate(&event, null, 0, 0);
+    try std.testing.expect(translation.needs_redraw);
+
+    // The repaint request has to travel as an event as well, or `waitEvent`
+    // would swallow it and block again with the window still blank.
+    try std.testing.expect(translation.event != null);
+    if (translation.event) |framework_event| {
+        switch (framework_event) {
+            .expose_requested => {},
+            else => return error.TestUnexpectedResult,
+        }
+    }
 }
 
 test "configure notify reports the new size" {

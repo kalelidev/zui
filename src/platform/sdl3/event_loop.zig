@@ -15,6 +15,8 @@ pub const Translation = struct {
     event: ?events_mod.Event = null,
     /// Set when SDL reported that the window is going away.
     quit: bool = false,
+    /// Set when the window has to be painted again: an expose or a resize.
+    needs_redraw: bool = false,
 };
 
 /// Translates one SDL3 event.
@@ -38,13 +40,25 @@ pub fn translate(event: *const sdl.SDL_Event) Translation {
             const width = event.window.data1;
             const height = event.window.data2;
             if (width <= 0 or height <= 0) break :blk .{};
-            break :blk .{ .event = .{ .resized = .{
-                .size = .{
-                    .width = @floatFromInt(width),
-                    .height = @floatFromInt(height),
-                },
-            } } };
+            break :blk .{
+                .event = .{ .resized = .{
+                    .size = .{
+                        .width = @floatFromInt(width),
+                        .height = @floatFromInt(height),
+                    },
+                } },
+                // The previous frame is the wrong size now, so it has to be
+                // painted again whether or not the application asks.
+                .needs_redraw = true,
+            };
         },
+
+        // The window lost its contents and has to be painted again. Reported as
+        // a framework event as well as a flag, for the same reason as in the X11
+        // backend: `waitEvent` returns as soon as a translation produces an
+        // event, so a bare flag would leave the loop blocked with a repaint
+        // pending.
+        sdl.SDL_EVENT_WINDOW_EXPOSED => .{ .event = .{ .expose_requested = {} }, .needs_redraw = true },
 
         sdl.SDL_EVENT_WINDOW_FOCUS_GAINED => .{ .event = .{ .focus_changed = .{ .focused = true } } },
         sdl.SDL_EVENT_WINDOW_FOCUS_LOST => .{ .event = .{ .focus_changed = .{ .focused = false } } },
@@ -188,9 +202,29 @@ test "resize carries the new pixel size" {
 
     const translation = translate(&event);
     try std.testing.expect(!translation.quit);
+    // A resized window has to be painted again.
+    try std.testing.expect(translation.needs_redraw);
     const resized = translation.event.?.resized;
     try std.testing.expectEqual(@as(f32, 1024), resized.size.width);
     try std.testing.expectEqual(@as(f32, 768), resized.size.height);
+}
+
+test "an exposed window asks for a redraw and reaches the application" {
+    const event = emptyEvent(@intCast(sdl.SDL_EVENT_WINDOW_EXPOSED));
+
+    const translation = translate(&event);
+    try std.testing.expect(translation.needs_redraw);
+    try std.testing.expect(!translation.quit);
+
+    // The repaint request has to travel as an event as well, or `waitEvent`
+    // would swallow it and block again with the window still blank.
+    try std.testing.expect(translation.event != null);
+    if (translation.event) |framework_event| {
+        switch (framework_event) {
+            .expose_requested => {},
+            else => return error.TestUnexpectedResult,
+        }
+    }
 }
 
 test "a zero-sized resize is ignored" {

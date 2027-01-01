@@ -34,6 +34,10 @@ pub const Runtime = struct {
     /// Set once the platform asked the application to stop. The application is
     /// still free to keep running: this is a request, not an exit.
     should_close: bool = false,
+    /// Set when the window has to be painted again (expose, resize). Read it
+    /// with `takeRedraw`, which clears it; this is the same contract the X11
+    /// backend offers, so a program can swap one for the other.
+    needs_redraw: bool = true,
 
     /// Starts SDL's video subsystem and opens the window.
     pub fn init(title: [*c]const u8, width: c_int, height: c_int) Error!Runtime {
@@ -131,6 +135,7 @@ pub const Runtime = struct {
     fn handleNative(runtime: *Runtime, native: *sdl.SDL_Event) ?events_mod.Event {
         const translation = event_loop_mod.translate(native);
         if (translation.quit) runtime.should_close = true;
+        if (translation.needs_redraw) runtime.needs_redraw = true;
         return translation.event;
     }
 
@@ -141,6 +146,20 @@ pub const Runtime = struct {
     /// True while the platform has not asked to close.
     pub fn running(runtime: *const Runtime) bool {
         return !runtime.should_close;
+    }
+
+    /// True when the frame buffer must be repainted, and clears the flag.
+    ///
+    /// Repaint requests also travel as an `.expose_requested` or `.resized`
+    /// event, so a loop that dispatches every event it receives repaints without
+    /// calling this. It exists for loops that decide on their own when to draw,
+    /// and because the X11 backend has always offered it: without it here the
+    /// two backends were not interchangeable, which `src/platform/platform.zig`
+    /// and `README.md` both claim they are.
+    pub fn takeRedraw(runtime: *Runtime) bool {
+        const needed = runtime.needs_redraw;
+        runtime.needs_redraw = false;
+        return needed;
     }
 };
 
@@ -154,4 +173,23 @@ test "should_close defaults to false" {
     const runtime: Runtime = .{ .surface = undefined };
     try std.testing.expect(!runtime.should_close);
     try std.testing.expect(runtime.running());
+}
+
+test "a fresh runtime starts needing its first frame" {
+    // Same reasoning as above: no window is created, only the loop state is
+    // checked. The flag starts set so that the first frame is always drawn,
+    // which is what the X11 backend does too.
+    const runtime: Runtime = .{ .surface = undefined };
+    try std.testing.expect(runtime.needs_redraw);
+}
+
+test "takeRedraw reports a pending repaint once and then clears it" {
+    var runtime: Runtime = .{ .surface = undefined, .needs_redraw = false };
+
+    try std.testing.expect(!runtime.takeRedraw());
+
+    runtime.needs_redraw = true;
+    try std.testing.expect(runtime.takeRedraw());
+    // Reading it cleared the request: the next frame is not forced.
+    try std.testing.expect(!runtime.takeRedraw());
 }

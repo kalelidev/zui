@@ -117,6 +117,16 @@ pub const Event = union(enum) {
     resized: struct {
         size: Size,
     },
+    /// The platform lost the contents of the window and asks for a repaint: an
+    /// expose event on X11, `SDL_EVENT_WINDOW_EXPOSED` on SDL3. The geometry is
+    /// unchanged; the frame simply has to be drawn again.
+    ///
+    /// This travels as an ordinary event rather than as a backend flag alone so
+    /// that a repaint can reach the application while the loop is blocked in
+    /// `waitEvent`. A flag by itself would set `needs_redraw` and go straight
+    /// back to waiting, leaving the window blank until some unrelated input
+    /// arrived.
+    expose_requested: void,
     /// The platform asked the application to close.
     close_requested: void,
 };
@@ -261,6 +271,8 @@ pub fn dispatch(state: *State, model: Model, event: Event) Outcome {
         .close_requested => outcome.should_close = true,
 
         .resized => outcome.needs_redraw = true,
+
+        .expose_requested => outcome.needs_redraw = true,
 
         .focus_changed => |focus| {
             state.focused = focus.focused;
@@ -781,6 +793,20 @@ test "close and resize events map to the expected outcome" {
 
     const close = dispatch(&state, fixture.model, .{ .close_requested = {} });
     try std.testing.expect(close.should_close);
+}
+
+test "an expose request asks for a redraw and does not close" {
+    var fixture: Fixture = .{};
+    try fixture.init(std.testing.allocator, null, null);
+    defer fixture.deinit();
+
+    var state = State.empty;
+
+    // The window contents are gone. Nothing about the geometry changed, so
+    // there is nothing to re-layout, but the frame has to be painted again.
+    const exposed = dispatch(&state, fixture.model, .{ .expose_requested = {} });
+    try std.testing.expect(exposed.needs_redraw);
+    try std.testing.expect(!exposed.should_close);
 }
 
 test "keyboard events are accepted without a target" {
