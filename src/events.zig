@@ -168,8 +168,13 @@ pub fn hitTest(model: Model, position: Point) ?Hit {
 
 fn acceptsPointer(node: *const Node) bool {
     return switch (node.kind) {
-        // Buttons and text fields are the interactive primitives.
-        .button => |button| button.enabled,
+        // Buttons and text fields are the interactive primitives. A disabled
+        // button is still a target: it is a visible, opaque control, so a click
+        // that lands on it must not fall through to the container behind it —
+        // pressing a disabled control should do nothing, not scroll the list
+        // underneath. What makes it inert is `pressTarget` and `invokeClick`,
+        // not hiding it from hit-testing.
+        .button => true,
         .text_field => true,
         // Text and spacers are inert; hit-testing them would make a click on a
         // label fall through to nothing instead of the surrounding button.
@@ -178,10 +183,25 @@ fn acceptsPointer(node: *const Node) bool {
     };
 }
 
+/// The node a press is recorded for, or null when the node is inert.
+///
+/// A disabled button is hit-tested so that it blocks what is behind it, but it
+/// never becomes the press target: releasing over it does nothing, so there is
+/// no press to remember and no frame worth redrawing.
+fn pressTarget(node: *const Node) ?*const Node {
+    return switch (node.kind) {
+        .button => |button| if (button.enabled) node else null,
+        else => node,
+    };
+}
+
 /// Tracks the interaction state dispatch needs across events.
 pub const State = struct {
     /// Key of the node currently under the pointer.
     hovered: ?component.Key = null,
+    /// Address of the node currently under the pointer. Only ever compared,
+    /// never dereferenced — see `Interaction.hovered_node`.
+    hovered_node: ?*const Node = null,
     /// The node that received the last pointer-down, i.e. the click target.
     /// Tracked as the node itself: keys may repeat or be absent, and a click
     /// must reach exactly what was pressed.
@@ -213,6 +233,8 @@ pub const State = struct {
         return .{
             .hovered = state.hovered,
             .pressed = state.pressed_key,
+            .hovered_node = state.hovered_node,
+            .pressed_node = state.pressed,
         };
     }
 };
@@ -236,6 +258,17 @@ fn pressedKindOf(node: *const Node) PressedKind {
 pub const Interaction = struct {
     hovered: ?component.Key = null,
     pressed: ?component.Key = null,
+    /// Address of the hovered node, as dispatch last saw it.
+    ///
+    /// Compared against the address of the node being painted and never
+    /// dereferenced, so reading it stays safe after the caller has rebuilt or
+    /// freed its node storage. It exists for components built without a `Key`:
+    /// a key identifies a component across frames, an address only identifies a
+    /// storage slot. At worst the wrong component highlights; nothing is read
+    /// through the pointer.
+    hovered_node: ?*const Node = null,
+    /// Address of the node currently held down. Same rules as `hovered_node`.
+    pressed_node: ?*const Node = null,
 
     pub const none: Interaction = .{};
 };
@@ -303,19 +336,27 @@ pub fn dispatch(state: *State, model: Model, event: Event) Outcome {
             }
             const hit = hitTest(model, moved.position);
             const new_hovered = if (hit) |h| h.key else null;
-            // Compare optionals: both null -> same, one null -> different, both some -> compare values
-            const same = if (new_hovered == null and state.hovered == null) true else if (new_hovered == null or state.hovered == null) false else component.Key.eql(new_hovered.?, state.hovered.?);
-            if (!same) {
+            const new_hovered_node = if (hit) |h| h.node else null;
+            // Two nodes can be different components and still both have no key,
+            // so the address has to be compared as well or moving between two
+            // unkeyed buttons would never ask for a redraw.
+            const same_key = if (new_hovered == null and state.hovered == null) true else if (new_hovered == null or state.hovered == null) false else component.Key.eql(new_hovered.?, state.hovered.?);
+            const same_node = if (new_hovered_node == null and state.hovered_node == null) true else if (new_hovered_node == null or state.hovered_node == null) false else new_hovered_node.? == state.hovered_node.?;
+            if (!same_key or !same_node) {
                 state.hovered = new_hovered;
+                state.hovered_node = new_hovered_node;
                 outcome.needs_redraw = true;
             }
         },
 
         .pointer_down => |down| {
             const hit = hitTest(model, down.position);
-            state.pressed = if (hit) |h| h.node else null;
-            state.pressed_key = if (hit) |h| h.key else null;
-            state.pressed_kind = if (hit) |h| pressedKindOf(h.node) else .other;
+            // `target` below is the text field the click landed on; this is the
+            // node the press is recorded for, which is not always the same one.
+            const press_node = if (hit) |h| pressTarget(h.node) else null;
+            state.pressed = press_node;
+            state.pressed_key = if (press_node) |node| node.key else null;
+            state.pressed_kind = if (press_node) |node| pressedKindOf(node) else .other;
 
             // Clicking a text field gives it keyboard focus and puts the cursor
             // on the clicked cell; clicking anywhere else drops field focus.
@@ -640,19 +681,83 @@ test "text and spacers are not pointer targets" {
     try std.testing.expect(hitTest(model, Point.init(5, 5)) == null);
 }
 
-test "a disabled button is not a pointer target" {
+test "a disabled button blocks the click but never fires" {
+    const Counter = struct {
+        calls: usize = 0,
+        fn onClick(context: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.calls += 1;
+        }
+    };
+    var counter = Counter{};
+
     var storage: Node = undefined;
-    const disabled = component.Button.node(&storage, component.Key.none, component.Modifier.none.withSize(30, 30), "NO", null, null);
-    // Rebuild with enabled = false.
-    var node = disabled.*;
-    node.kind.button.enabled = false;
-    const root: *const Node = &node;
+    const root = component.Button.nodeWith(
+        &storage,
+        component.Key.init(1),
+        component.Modifier.none.withSize(30, 30),
+        "NO",
+        Counter.onClick,
+        &counter,
+        .{ .enabled = false },
+    );
 
     var engine = layout_mod.Engine.init(std.testing.allocator, .{});
     defer engine.deinit();
     const model = try engine.layout(root, Size.init(100, 100));
 
-    try std.testing.expect(hitTest(model, Point.init(5, 5)) == null);
+    // Still a target: the button is visible and opaque, so a click on it must
+    // not fall through to whatever is behind it.
+    const hit = hitTest(model, Point.init(5, 5));
+    try std.testing.expect(hit != null);
+    try std.testing.expect(hit.?.node == root);
+
+    var state = State.empty;
+    _ = dispatch(&state, model, .{ .pointer_down = .{ .position = Point.init(5, 5), .button = .left } });
+
+    // It never becomes the press target, so there is nothing to release.
+    try std.testing.expect(state.pressed == null);
+    const outcome = dispatch(&state, model, .{ .pointer_up = .{ .position = Point.init(5, 5), .button = .left } });
+
+    try std.testing.expectEqual(@as(usize, 0), counter.calls);
+    try std.testing.expect(!outcome.should_close);
+    try std.testing.expect(!outcome.needs_redraw);
+}
+
+test "pressing a disabled button does not scroll the region behind it" {
+    // The reason a disabled button is still hit-tested. Without it the press
+    // would land on the scroll viewport underneath and start a drag, which is
+    // not what clicking a disabled control should do.
+    var button_storage: Node = undefined;
+    const disabled = component.Button.nodeWith(
+        &button_storage,
+        component.Key.init(1),
+        component.Modifier.none.withSize(100, 200),
+        "NO",
+        null,
+        null,
+        .{ .enabled = false },
+    );
+    var scroll_state = component.ScrollState{};
+    var scroll_storage: Node = undefined;
+    const root = component.Scroll.node(
+        &scroll_storage,
+        component.Key.init(2),
+        component.Modifier.none.withSize(100, 50),
+        &scroll_state,
+        disabled,
+    );
+
+    var engine = layout_mod.Engine.init(std.testing.allocator, .{});
+    defer engine.deinit();
+    const model = try engine.layout(root, Size.init(100, 50));
+
+    var state = State.empty;
+    _ = dispatch(&state, model, .{ .pointer_down = .{ .position = Point.init(50, 20), .button = .left } });
+    try std.testing.expect(state.drag_scroll == null);
+
+    _ = dispatch(&state, model, .{ .pointer_moved = .{ .position = Point.init(50, 5) } });
+    try std.testing.expectEqual(@as(f32, 0), scroll_state.offset);
 }
 
 test "a click inside the button runs its handler once" {
@@ -1340,4 +1445,36 @@ test "a scroll drag survives an ordinary frame rebuild" {
     try std.testing.expect(moved.needs_redraw);
     try std.testing.expectEqual(@as(f32, 20), scroll_state.offset);
     try std.testing.expect(state.drag_scroll != null);
+}
+
+
+test "hovering an unkeyed button records its address and asks for a redraw" {
+    var storage: Node = undefined;
+    const button = component.Button.node(&storage, component.Key.none, component.Modifier.none.withSize(40, 20), "OK", null, null);
+
+    var engine = layout_mod.Engine.init(std.testing.allocator, .{});
+    defer engine.deinit();
+    const model = try engine.layout(button, Size.init(100, 40));
+
+    var state = State.empty;
+    const center = Point.init(20, 10);
+
+    // Nothing hovered yet: entering the button has to request a redraw even
+    // though neither node has a key to compare.
+    const enter = dispatch(&state, model, .{ .pointer_moved = .{ .position = center } });
+    try std.testing.expect(enter.needs_redraw);
+    try std.testing.expect(state.hovered_node == button);
+
+    const summary = state.interaction();
+    try std.testing.expect(summary.hovered_node == button);
+    try std.testing.expect(summary.hovered == null);
+
+    // Staying on the same node changes nothing.
+    const stay = dispatch(&state, model, .{ .pointer_moved = .{ .position = center } });
+    try std.testing.expect(!stay.needs_redraw);
+
+    // Leaving it does.
+    const leave = dispatch(&state, model, .{ .pointer_moved = .{ .position = Point.init(90, 35) } });
+    try std.testing.expect(leave.needs_redraw);
+    try std.testing.expect(state.hovered_node == null);
 }

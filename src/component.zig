@@ -483,6 +483,16 @@ pub const Text = struct {
 pub const Button = struct {
     pub const ClickHandler = *const fn (?*anyopaque) void;
 
+    /// Optional properties of a button. Every field has a default, so a caller
+    /// can pass `.{}` and spell out only what it cares about.
+    pub const Options = struct {
+        /// A disabled button is drawn muted, never fires its handler, and never
+        /// shows hover or press feedback. It is still hit-tested: it is a
+        /// visible, opaque control, so a click that lands on it must not fall
+        /// through to whatever is behind it.
+        enabled: bool = true,
+    };
+
     pub fn node(
         storage: *Node,
         key: Key,
@@ -491,8 +501,27 @@ pub const Button = struct {
         on_click: ?ClickHandler,
         context: ?*anyopaque,
     ) *const Node {
+        return nodeWith(storage, key, modifier, label, on_click, context, .{});
+    }
+
+    /// Builds a button with explicit options. `node` is the short form and
+    /// always builds an enabled one, so existing call sites keep compiling.
+    pub fn nodeWith(
+        storage: *Node,
+        key: Key,
+        modifier: Modifier,
+        label: []const u8,
+        on_click: ?ClickHandler,
+        context: ?*anyopaque,
+        options: Options,
+    ) *const Node {
         return Node.build(storage, key, modifier, .{
-            .button = .{ .label = label, .on_click = on_click, .context = context },
+            .button = .{
+                .label = label,
+                .enabled = options.enabled,
+                .on_click = on_click,
+                .context = context,
+            },
         });
     }
 };
@@ -701,6 +730,24 @@ test "button keeps its label, handler and enabled flag" {
     try std.testing.expect(button.kind.button.on_click != null);
     try std.testing.expectEqual(@as(usize, 0), button.children().len);
     try std.testing.expect(button.isValid());
+}
+
+test "a button can be built disabled and the short form stays enabled" {
+    var disabled_storage: Node = undefined;
+    const disabled = Button.nodeWith(&disabled_storage, Key.init(1), .{}, "Save", null, null, .{ .enabled = false });
+    try std.testing.expect(!disabled.kind.button.enabled);
+    // Disabling is a property, not a defect: the node is still valid.
+    try std.testing.expect(disabled.isValid());
+    try std.testing.expectEqualStrings("Save", disabled.kind.button.label);
+
+    var plain_storage: Node = undefined;
+    const plain = Button.node(&plain_storage, Key.init(2), .{}, "Save", null, null);
+    try std.testing.expect(plain.kind.button.enabled);
+
+    // An empty options value is the same as the short form.
+    var default_storage: Node = undefined;
+    const defaulted = Button.nodeWith(&default_storage, Key.init(3), .{}, "Save", null, null, .{});
+    try std.testing.expect(defaulted.kind.button.enabled);
 }
 
 test "modifier validity rejects negative padding and bad sizes" {

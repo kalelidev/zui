@@ -3,7 +3,7 @@
 //! This file exists so the snippet in the README is proven to compile and run
 //! rather than merely look plausible. If the README changes, change this too.
 //!
-//! Run: zig build run-readme-example
+//! Run: zig build run-readme
 const std = @import("std");
 const zui = @import("zui");
 const platform = @import("platform");
@@ -14,8 +14,13 @@ const Ui = struct {
     root: zui.Node = undefined,
     column: zui.Node = undefined,
     title: zui.Node = undefined,
-    body: zui.Node = undefined,
+    button: zui.Node = undefined,
     children: [2]*const zui.Node = undefined,
+    /// Storage for the button label, which the button node borrows.
+    label_buffer: [32]u8 = undefined,
+    clicks: usize = 0,
+    /// Hover and press feedback, maintained by event dispatch.
+    dispatch_state: zui.DispatchState = .empty,
 
     fn build(ui: *Ui) *const zui.Node {
         ui.title = zui.Text.node(&ui.title, zui.Key.init(1), .{}, .{
@@ -23,13 +28,17 @@ const Ui = struct {
             .style = .{ .size = 28, .color = zui.Color.fromRgb(0x1A1A1A), .weight = .bold },
         }).*;
 
-        ui.body = zui.Text.node(&ui.body, zui.Key.init(2), .{}, .{
-            .text = "A declarative native UI framework for Zig",
-            .style = .{ .size = 14, .color = zui.Color.fromRgb(0x666666) },
-        }).*;
+        const label = std.fmt.bufPrint(&ui.label_buffer, "Clicks: {d}", .{ui.clicks}) catch "";
+        ui.button = zui.Button.node(
+            &ui.button,
+            zui.Key.init(2),
+            zui.Modifier.none.withSize(160, 40),
+            label,
+            onClick,
+            ui,
+        ).*;
 
-        ui.children = .{ &ui.title, &ui.body };
-
+        ui.children = .{ &ui.title, &ui.button };
         ui.column = zui.Column.node(&ui.column, zui.Key.init(3), .{}, &ui.children, 12, .start, .start).*;
 
         ui.root = zui.Box.node(
@@ -48,6 +57,13 @@ const Ui = struct {
     }
 };
 
+/// The handler runs on a completed click. The context is borrowed: `main` keeps
+/// `ui` alive for as long as the window exists.
+fn onClick(context: ?*anyopaque) void {
+    const ui: *Ui = @ptrCast(@alignCast(context.?));
+    ui.clicks += 1;
+}
+
 pub fn main(init: std.process.Init) !void {
     // 1. Open a window. This is the only platform-specific line: swap
     //    `platform.x11` for `platform.sdl3` and nothing else changes.
@@ -65,61 +81,43 @@ pub fn main(init: std.process.Init) !void {
 
     var ui: Ui = .{};
 
-    // 3. Draw one frame, then redraw only when something asks for it.
-    //
-    //    Redrawing is not optional after a resize: the window is now a
-    //    different size, so the surface must be repainted or the extra area
-    //    stays blank/garbage. A minimized window reports a zero size, and
-    //    `App` falls back to the last valid size instead of failing, but we
-    //    still skip the frame: painting into a zero-area window is wasted work.
-    const redraw = struct {
-        fn now(app_ptr: *zui.App, ui_ptr: *Ui, size_value: zui.Size) !void {
-            if (size_value.width < 1 or size_value.height < 1) return;
-            _ = try app_ptr.draw(ui_ptr.build());
-        }
-    };
-    try redraw.now(&app, &ui, runtime.size());
+    // 3. Draw the first frame. Its model is what event dispatch hit-tests
+    //    against, so it has to exist before the first event can be handled.
+    var model = try app.draw(ui.build());
 
     // 4. Block on input. An idle window uses no CPU.
+    var dirty = false;
     while (runtime.running()) {
         // Drain what is already queued before blocking, so a burst of events is
         // handled in one pass and the loop cannot miss a pending close.
-        var dirty = false;
         while (runtime.pollEvent()) |event| {
-            dirty = handle(&runtime, event) or dirty;
+            const outcome = zui.events.dispatch(&ui.dispatch_state, model, event);
+            if (outcome.needs_redraw) dirty = true;
+            if (outcome.should_close) runtime.should_close = true;
         }
 
-        if (runtime.running()) {
+        // An expose or a resize already arrives as `needs_redraw` through
+        // dispatch. `takeRedraw` covers the rest: the platform knows the window
+        // has to be painted again without an event the application can see.
+        if (runtime.takeRedraw()) dirty = true;
+
+        if (dirty) {
+            dirty = false;
+            const size_value = runtime.size();
+            // A minimized window reports a zero size. `App` would fall back to
+            // the last valid size, but painting into a zero-area window is
+            // wasted work, so skip the frame.
+            if (size_value.width >= 1 and size_value.height >= 1) {
+                app.interaction = ui.dispatch_state.interaction();
+                model = try app.draw(ui.build());
+            }
+        }
+
+        if (runtime.running() and !dirty) {
             const event = runtime.waitEvent() orelse break;
-            dirty = handle(&runtime, event) or dirty;
+            const outcome = zui.events.dispatch(&ui.dispatch_state, model, event);
+            if (outcome.needs_redraw) dirty = true;
+            if (outcome.should_close) runtime.should_close = true;
         }
-
-        // Repaint only when the visible result can have changed. Repainting on
-        // every pointer move would burn CPU for nothing, which defeats the
-        // point of a blocking loop. The surface size is read from the platform,
-        // not from the renderer: the renderer learns the new size inside the
-        // next frame.
-        //
-        // `takeRedraw` matters for a reason an event loop cannot see: the server
-        // sends Expose when the window was obscured and is visible again — after
-        // being minimized, covered, or moved off screen. Expose produces no
-        // framework event, so without this check the restored window stays
-        // black. It never fires while the window sits still.
-        if (dirty or runtime.takeRedraw()) try redraw.now(&app, &ui, runtime.size());
-    }
-}
-
-/// Applies one framework event. Returns true when the window must be repainted.
-fn handle(runtime: *platform.x11.Runtime, event: zui.Event) bool {
-    switch (event) {
-        .close_requested => {
-            runtime.should_close = true;
-            return false;
-        },
-        // A resize makes the previous frame the wrong size, so it must be
-        // repainted. This is the difference between a window that follows its
-        // new geometry and one that stays frozen at the old size.
-        .resized => return true,
-        else => return false,
     }
 }

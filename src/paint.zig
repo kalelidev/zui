@@ -135,10 +135,15 @@ fn buttonSurface(node: *const Node, theme: Theme, interaction: Interaction) Colo
     var surface = theme.palette.primary;
     if (!button.enabled) {
         surface = mix(surface, theme.palette.background, 0.5);
-    } else if (isPressed(interaction, node.key)) {
-        surface = mix(surface, Color.black, 0.18);
-    } else if (isHovered(interaction, node.key)) {
-        surface = mix(surface, Color.white, 0.12);
+    } else if (isPressed(interaction, node)) {
+        // Dark enough to read as "held down" at a glance. The previous 0.18
+        // moved the primary colour by barely a fifth of a shade, which on a
+        // filled button was easy to miss entirely.
+        surface = mix(surface, Color.black, 0.28);
+    } else if (isHovered(interaction, node)) {
+        // Light enough to read as "the pointer is on me". 0.12 was measurable
+        // but not visible on a large filled button.
+        surface = mix(surface, Color.white, 0.22);
     }
     return surface;
 }
@@ -212,17 +217,29 @@ fn paintTextField(renderer: *Renderer, content: Rect, field: component.TextField
 
 /// True when `key` is the hovered node's key. Nodes without a key never show
 /// feedback: keys are what ties a description to the interaction state.
-fn isHovered(interaction: Interaction, key: component.Key) bool {
-    if (key.isNone()) return false;
-    return if (interaction.hovered) |hovered| component.Key.eql(hovered, key) else false;
+/// True when `node` is the hovered one. A key identifies a component across
+/// frames; a node built without one is matched by the address of its storage
+/// slot, which is compared and never dereferenced. That fallback can highlight
+/// the wrong component if the caller reuses one slot for two different unkeyed
+/// components between frames — a visual-only limitation, and the reason a `Key`
+/// is still the recommended way to identify anything interactive.
+fn isHovered(interaction: Interaction, node: *const Node) bool {
+    if (!node.key.isNone()) {
+        return if (interaction.hovered) |hovered| component.Key.eql(hovered, node.key) else false;
+    }
+    const hovered = interaction.hovered_node orelse return false;
+    return hovered == node;
 }
 
-/// True when `key` is both pressed and under the pointer: dragging out of a
+/// True when `node` is both pressed and under the pointer: dragging out of a
 /// held button un-presses it visually, like every desktop toolkit.
-fn isPressed(interaction: Interaction, key: component.Key) bool {
-    if (key.isNone()) return false;
-    const pressing = if (interaction.pressed) |pressed| component.Key.eql(pressed, key) else false;
-    return pressing and isHovered(interaction, key);
+fn isPressed(interaction: Interaction, node: *const Node) bool {
+    if (!node.key.isNone()) {
+        const pressing = if (interaction.pressed) |pressed| component.Key.eql(pressed, node.key) else false;
+        return pressing and isHovered(interaction, node);
+    }
+    const pressed = interaction.pressed_node orelse return false;
+    return pressed == node and isHovered(interaction, node);
 }
 
 /// Mixes `base` towards `target` by `t` (0 = base, 1 = target), rounding per
@@ -855,4 +872,82 @@ test "a button label contrasts with an explicit background" {
     // The label is actually there. Painted in `on_primary` it would be exactly
     // the explicit background and this count would be zero.
     try std.testing.expect(ink_pixels > 0);
+}
+
+
+test "an unkeyed button still shows hover and press feedback" {
+    // A `Key` identifies a component across frames; a button built without one
+    // used to get no feedback at all, because the interaction summary was keyed
+    // only. Dispatch now also records the address of the hovered and pressed
+    // node, which is compared — never dereferenced — when the key is absent.
+    var storage: Node = undefined;
+    const button = component.Button.node(&storage, component.Key.none, component.Modifier.none.withSize(20, 40), "OK", null, null);
+
+    var engine = layout.Engine.init(std.testing.allocator, .{});
+    defer engine.deinit();
+    const model = try engine.layout(button, geometry.Size.init(20, 40));
+
+    var renderer = try Renderer.init(std.testing.allocator, geometry.Size.init(20, 40));
+    defer renderer.deinit();
+    const primary = Theme.light.palette.primary;
+
+    // Plain surface.
+    renderer.clear(Color.black);
+    paint(model, &renderer, Theme.light, .none);
+    try std.testing.expect(Color.eql(primary, renderer.getPixel(2, 38)));
+
+    // Hovered by address.
+    renderer.clear(Color.black);
+    paint(model, &renderer, Theme.light, .{ .hovered_node = button });
+    const hover = renderer.getPixel(2, 38);
+    try std.testing.expect(!Color.eql(hover, primary));
+
+    // Pressed and hovered by address.
+    renderer.clear(Color.black);
+    paint(model, &renderer, Theme.light, .{ .hovered_node = button, .pressed_node = button });
+    const press = renderer.getPixel(2, 38);
+    try std.testing.expect(!Color.eql(press, primary));
+    try std.testing.expect(!Color.eql(press, hover));
+
+    // A different node's address must not highlight this one.
+    var other_storage: Node = undefined;
+    const other = component.Button.node(&other_storage, component.Key.none, component.Modifier.none.withSize(20, 40), "NO", null, null);
+    renderer.clear(Color.black);
+    paint(model, &renderer, Theme.light, .{ .hovered_node = other });
+    try std.testing.expect(Color.eql(primary, renderer.getPixel(2, 38)));
+}
+
+test "a disabled button shows no hover or press feedback" {
+    var storage: Node = undefined;
+    const disabled = component.Button.nodeWith(
+        &storage,
+        component.Key.init(1),
+        component.Modifier.none.withSize(20, 40),
+        "OK",
+        null,
+        null,
+        .{ .enabled = false },
+    );
+
+    var engine = layout.Engine.init(std.testing.allocator, .{});
+    defer engine.deinit();
+    const model = try engine.layout(disabled, geometry.Size.init(20, 40));
+
+    var renderer = try Renderer.init(std.testing.allocator, geometry.Size.init(20, 40));
+    defer renderer.deinit();
+
+    renderer.clear(Color.black);
+    paint(model, &renderer, Theme.light, .none);
+    const plain_disabled = renderer.getPixel(2, 38);
+    try std.testing.expect(!Color.eql(plain_disabled, Theme.light.palette.primary));
+
+    // Hovered and pressed: a disabled control stays inert and looks it.
+    renderer.clear(Color.black);
+    paint(model, &renderer, Theme.light, .{
+        .hovered = component.Key.init(1),
+        .pressed = component.Key.init(1),
+        .hovered_node = disabled,
+        .pressed_node = disabled,
+    });
+    try std.testing.expect(Color.eql(plain_disabled, renderer.getPixel(2, 38)));
 }

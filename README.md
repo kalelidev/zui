@@ -49,9 +49,9 @@ ZUI takes the opposite stance:
 - [x] Vertical scrolling (wheel + drag, clipped to the viewport)
 - [x] Multi-line text, line height, clipping and elision
 - [x] Notes, form and scrollable-list examples
+- [x] Repaint-on-expose on both backends, and a window that repaints when it is uncovered
 
 **In progress / Next**
-- [ ] Repaint-on-expose parity between the X11 and SDL3 backends
 - [ ] Disabled buttons, and hover/press feedback for buttons without a `Key`
 - [ ] Less boilerplate for owning node storage across frames
 - [ ] Recorded performance regression baseline
@@ -97,8 +97,11 @@ const Ui = struct {
     root: zui.Node = undefined,
     column: zui.Node = undefined,
     title: zui.Node = undefined,
-    body: zui.Node = undefined,
+    button: zui.Node = undefined,
     children: [2]*const zui.Node = undefined,
+    label_buffer: [32]u8 = undefined,
+    clicks: usize = 0,
+    dispatch_state: zui.DispatchState = .empty,
 
     fn build(ui: *Ui) *const zui.Node {
         ui.title = zui.Text.node(&ui.title, zui.Key.init(1), .{}, .{
@@ -106,12 +109,17 @@ const Ui = struct {
             .style = .{ .size = 28, .color = zui.Color.fromRgb(0x1A1A1A), .weight = .bold },
         }).*;
 
-        ui.body = zui.Text.node(&ui.body, zui.Key.init(2), .{}, .{
-            .text = "A declarative native UI framework for Zig",
-            .style = .{ .size = 14, .color = zui.Color.fromRgb(0x666666) },
-        }).*;
+        const label = std.fmt.bufPrint(&ui.label_buffer, "Clicks: {d}", .{ui.clicks}) catch "";
+        ui.button = zui.Button.node(
+            &ui.button,
+            zui.Key.init(2),
+            zui.Modifier.none.withSize(160, 40),
+            label,
+            onClick,
+            ui,
+        ).*;
 
-        ui.children = .{ &ui.title, &ui.body };
+        ui.children = .{ &ui.title, &ui.button };
         ui.column = zui.Column.node(&ui.column, zui.Key.init(3), .{}, &ui.children, 12, .start, .start).*;
 
         ui.root = zui.Box.node(
@@ -130,7 +138,13 @@ const Ui = struct {
     }
 };
 
+fn onClick(context: ?*anyopaque) void {
+    const ui: *Ui = @ptrCast(@alignCast(context.?));
+    ui.clicks += 1;
+}
+
 pub fn main(init: std.process.Init) !void {
+    // Swap `platform.x11` for `platform.sdl3` and nothing else changes.
     var runtime = try platform.x11.Runtime.init("Hello, ZUI", 480, 240);
     defer runtime.deinit();
 
@@ -143,46 +157,45 @@ pub fn main(init: std.process.Init) !void {
     runtime.attach(&app);
     var ui: Ui = .{};
 
-    const redraw = struct {
-        fn now(app_ptr: *zui.App, ui_ptr: *Ui, size: zui.Size) !void {
-            if (size.width < 1 or size.height < 1) return;
-            _ = try app_ptr.draw(ui_ptr.build());
-        }
-    };
-    try redraw.now(&app, &ui, runtime.size());
+    // The first frame has to exist before the first event can be dispatched:
+    // its model is what hit-testing works against.
+    var model = try app.draw(ui.build());
 
+    var dirty = false;
     while (runtime.running()) {
-        var dirty = false;
         while (runtime.pollEvent()) |event| {
-            dirty = handle(&runtime, event) or dirty;
+            const outcome = zui.events.dispatch(&ui.dispatch_state, model, event);
+            if (outcome.needs_redraw) dirty = true;
+            if (outcome.should_close) runtime.should_close = true;
         }
-        if (runtime.running()) {
+        // Expose and resize already arrive as `needs_redraw` through dispatch;
+        // `takeRedraw` covers a repaint the application never sees as an event.
+        if (runtime.takeRedraw()) dirty = true;
+
+        if (dirty) {
+            dirty = false;
+            const size_value = runtime.size();
+            // A minimized window reports a zero size: painting into it is
+            // wasted work, so skip the frame.
+            if (size_value.width >= 1 and size_value.height >= 1) {
+                app.interaction = ui.dispatch_state.interaction();
+                model = try app.draw(ui.build());
+            }
+        }
+
+        if (runtime.running() and !dirty) {
             const event = runtime.waitEvent() orelse break;
-            dirty = handle(&runtime, event) or dirty;
-        }
-        if (dirty or runtime.takeRedraw()) {
-            try redraw.now(&app, &ui, runtime.size());
+            const outcome = zui.events.dispatch(&ui.dispatch_state, model, event);
+            if (outcome.needs_redraw) dirty = true;
+            if (outcome.should_close) runtime.should_close = true;
         }
     }
-}
-
-fn handle(runtime: *platform.x11.Runtime, event: zui.Event) bool {
-    return switch (event) {
-        .close_requested => {
-            runtime.should_close = true;
-            false
-        },
-        .resized => true,
-        else => false,
-    };
 }
 ```
 
 Nodes are nested by pointer into caller-owned storage. A `Node` describes a component and owns nothing — that is what makes rebuilding the tree every frame cheap. Keep the storage alive for the lifetime of the frame loop.
 
-Swap `platform.x11` for `platform.sdl3` and nothing else changes — except for
-`takeRedraw()`, which only the X11 backend implements today (see
-*Known limitations*).
+Swap `platform.x11` for `platform.sdl3` and nothing else changes.
 
 ## Architecture
 
@@ -243,7 +256,6 @@ see `docs/UPGRADING.md`.
 - Text is drawn with a built-in 5x7 bitmap font covering ASCII; other codepoints measure correctly but render as a replacement glyph
 - No image loading or animations yet: single-line text input and vertical scrolling exist, images and animation are planned (see the component table)
 - Fixed-size layouts (no weights)
-- Repaint-on-expose is wired only in the X11 backend. `platform.sdl3` has no `takeRedraw()` yet, so switching the backend in a program that calls it does not compile today
 
 ## Supported components
 
