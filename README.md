@@ -10,7 +10,7 @@ No markup. No CSS. No hidden allocator.
 const root = zui.Box.node(&storage.root, key, modifier, &child, .start, .start);
 ```
 
-**Status:** Phase 1 complete · Pre-release  
+**Status:** Phase 1 complete · Phase 2 in progress · Pre-release  
 Targets **Zig 0.17.1** on Linux (X11 + Wayland verified).
 
 ---
@@ -28,10 +28,11 @@ ZUI takes the opposite stance:
 
 ## Features
 
-- Declarative composition (`Box`, `Row`, `Column`, `Text`, `TextField`, `Button`, `Spacer`)
+- Declarative composition (`Box`, `Row`, `Column`, `Text`, `TextField`, `Button`, `Spacer`, `Scroll`)
 - Real layout engine (measure + place, padding, spacing, alignment, constraints)
 - Stable component identity via caller-supplied `Key`s
 - Software rendering (RGBA framebuffer)
+- Vertical scrolling: wheel or pointer drag, clipped to the viewport
 - Two backends: raw xcb + MIT-SHM, or SDL3 (X11 / Wayland)
 - Blocking event loop — idle windows use ~0 % CPU
 - Typed theming (colors, text styles, spacing as values)
@@ -42,14 +43,18 @@ ZUI takes the opposite stance:
 - [x] Window + input (X11 / Wayland)
 - [x] Layout engine (Box, Row, Column, Spacer)
 - [x] Software renderer
-- [x] Basic components (Text, Button…)
+- [x] Basic components (Text, Button, Box, Row, Column, Spacer)
 - [x] Blocking event loop
 - [x] Single-line text input (editing, cursor, Tab focus)
+- [x] Vertical scrolling (wheel + drag, clipped to the viewport)
+- [x] Multi-line text, line height, clipping and elision
+- [x] Notes, form and scrollable-list examples
 
 **In progress / Next**
-- [ ] Scrolling
-- [ ] Better text rendering
-- [ ] Real application examples
+- [ ] Repaint-on-expose parity between the X11 and SDL3 backends
+- [ ] Disabled buttons, and hover/press feedback for buttons without a `Key`
+- [ ] Less boilerplate for owning node storage across frames
+- [ ] Recorded performance regression baseline
 
 **Later**
 - [ ] Reactive state
@@ -60,8 +65,8 @@ ZUI takes the opposite stance:
 ```bash
 git clone <repository> zui
 cd zui
-zig build test          # 174 core tests, no display needed
-zig build               # eleven binaries in zig-out/bin
+zig build test          # core + platform test suites, no display needed
+zig build               # builds every example into zig-out/bin
 ```
 
 ```bash
@@ -70,6 +75,10 @@ zig build run-sdl3      # SDL3 (X11 or Wayland)
 zig build run-counter
 zig build run-textfield # text input: editing, caret, Tab focus
 zig build run-multiline # hard line breaks, line height, elision
+zig build run-form      # small form: two fields, validation, status line
+zig build run-notes     # list + editor, no reactive state
+zig build run-list      # 40 selectable rows in a scroll viewport
+zig build run-scroll    # scrolling on its own
 zig build image         # headless → PPM
 ```
 
@@ -171,7 +180,9 @@ fn handle(runtime: *platform.x11.Runtime, event: zui.Event) bool {
 
 Nodes are nested by pointer into caller-owned storage. A `Node` describes a component and owns nothing — that is what makes rebuilding the tree every frame cheap. Keep the storage alive for the lifetime of the frame loop.
 
-Swap `platform.x11` for `platform.sdl3` and nothing else changes.
+Swap `platform.x11` for `platform.sdl3` and nothing else changes — except for
+`takeRedraw()`, which only the X11 backend implements today (see
+*Known limitations*).
 
 ## Architecture
 
@@ -227,11 +238,12 @@ see `docs/UPGRADING.md`.
 
 ## Known limitations
 
-- No reactive state or Hot Reload yet (Phase 2 / 3)
+- No reactive state or Hot Reload yet (Phase 3 / 4)
 - Linux only
-- ASCII text only (bitmap font)
-- No scrolling, image loading, or animations yet: text input exists and works, the other three are planned (see the component table)
+- Text is drawn with a built-in 5x7 bitmap font covering ASCII; other codepoints measure correctly but render as a replacement glyph
+- No image loading or animations yet: single-line text input and vertical scrolling exist, images and animation are planned (see the component table)
 - Fixed-size layouts (no weights)
+- Repaint-on-expose is wired only in the X11 backend. `platform.sdl3` has no `takeRedraw()` yet, so switching the backend in a program that calls it does not compile today
 
 ## Supported components
 
@@ -243,7 +255,7 @@ see `docs/UPGRADING.md`.
 | `Column` | Working | Fixed spacing; no weight distribution |
 | `Box` | Working | Single child, background, border, alignment |
 | `Spacer` | Working | Fixed empty space; `null` measures as zero, not flexible |
-| Scrollable | Planned | Not in the MVP |
+| Scroll (`Scroll`, `ScrollState`) | Working | Vertical only; wheel and pointer drag, content clipped to the viewport |
 | Text field | Working | Single line; edit, cursor, Home/End, Tab focus, click to place cursor. No selection or clipboard |
 | Image | Planned | No resource loading yet |
 | Checkbox / Slider / Tabs | Planned | Not in the MVP |
@@ -288,7 +300,7 @@ zig build run-benchmark -Doptimize=ReleaseFast
 
 ## Contributing
 
-Useful contributions right now: bug reports with a reproduction, tests for uncovered behavior, and portability work. Phase 2 (reactive state) needs a design discussion before code.
+Useful contributions right now: bug reports with a reproduction, tests for uncovered behavior, and portability work. Phase 3 (reactive state) needs a design discussion before code. The open items of Phase 2 are listed in `docs/ROADMAP.md`.
 
 ```bash
 zig build test --summary all

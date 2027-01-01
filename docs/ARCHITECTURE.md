@@ -591,7 +591,7 @@ Applications that require these capabilities must implement them using appropria
 
 ## Architecture Constraints
 
-- The initial implementation targets Zig 0.17.0, subject to compiler availability and verification.
+- The initial implementation targets Zig 0.17.1, which `build.zig.zon` pins through `minimum_zig_version`, subject to compiler availability and verification.
 - All framework and example application code must use Zig.
 - The framework must not require HTML, CSS, JavaScript, or a separate UI markup language.
 - The initial supported platform is Linux desktop.

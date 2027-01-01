@@ -28,7 +28,7 @@ if [ "${1:-}" = "--warn" ]; then
 fi
 
 # Keep in sync with docs/UPGRADING.md.
-PINNED_SDL3=3.4.18
+PINNED_SDL3=3.4.22
 PINNED_XCB=1.17.0
 PINNED_XCB_SHM=1.17.0
 PINNED_XCB_IMAGE=0.4.1

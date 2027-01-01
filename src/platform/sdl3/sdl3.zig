@@ -7413,9 +7413,9 @@ pub inline fn SDL_AUDIO_ISUNSIGNED(x: anytype) @TypeOf(!(SDL_AUDIO_ISSIGNED(x) !
 }
 pub const SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK = __helpers.cast(SDL_AudioDeviceID, __helpers.promoteIntLiteral(c_uint, 0xFFFFFFFF, .hex));
 pub const SDL_AUDIO_DEVICE_DEFAULT_RECORDING = __helpers.cast(SDL_AudioDeviceID, __helpers.promoteIntLiteral(c_uint, 0xFFFFFFFE, .hex));
-pub inline fn SDL_AUDIO_FRAMESIZE(x: anytype) @TypeOf(SDL_AUDIO_BYTESIZE(x.format) * x.channels) {
+pub inline fn SDL_AUDIO_FRAMESIZE(x: anytype) @TypeOf(__helpers.cast(c_uint, SDL_AUDIO_BYTESIZE(x.format)) * __helpers.cast(c_uint, x.channels)) {
     _ = &x;
-    return SDL_AUDIO_BYTESIZE(x.format) * x.channels;
+    return __helpers.cast(c_uint, SDL_AUDIO_BYTESIZE(x.format)) * __helpers.cast(c_uint, x.channels);
 }
 pub const SDL_PROP_AUDIOSTREAM_AUTO_CLEANUP_BOOLEAN = "SDL.audiostream.auto_cleanup";
 pub const SDL_bits_h_ = "";
@@ -8450,6 +8450,7 @@ pub const SDL_HINT_PS2_GS_WIDTH = "SDL_PS2_GS_WIDTH";
 pub const SDL_HINT_PS2_GS_HEIGHT = "SDL_PS2_GS_HEIGHT";
 pub const SDL_HINT_PS2_GS_PROGRESSIVE = "SDL_PS2_GS_PROGRESSIVE";
 pub const SDL_HINT_PS2_GS_MODE = "SDL_PS2_GS_MODE";
+pub const SDL_HINT_PS2_GS_COLOR_DEPTH = "SDL_PS2_GS_COLOR_DEPTH";
 pub const SDL_HINT_RPI_VIDEO_LAYER = "SDL_RPI_VIDEO_LAYER";
 pub const SDL_HINT_SCREENSAVER_INHIBIT_ACTIVITY_NAME = "SDL_SCREENSAVER_INHIBIT_ACTIVITY_NAME";
 pub const SDL_HINT_SHUTDOWN_DBUS_ON_QUIT = "SDL_SHUTDOWN_DBUS_ON_QUIT";
@@ -8721,7 +8722,7 @@ pub const SDL_TRAYENTRY_CHECKED = __helpers.promoteIntLiteral(c_uint, 0x40000000
 pub const SDL_version_h_ = "";
 pub const SDL_MAJOR_VERSION = @as(c_int, 3);
 pub const SDL_MINOR_VERSION = @as(c_int, 4);
-pub const SDL_MICRO_VERSION = @as(c_int, 18);
+pub const SDL_MICRO_VERSION = @as(c_int, 22);
 pub inline fn SDL_VERSIONNUM(major: anytype, minor: anytype, patch: anytype) @TypeOf(((major * __helpers.promoteIntLiteral(c_int, 1000000, .decimal)) + (minor * @as(c_int, 1000))) + patch) {
     _ = &major;
     _ = &minor;

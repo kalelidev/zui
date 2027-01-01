@@ -285,6 +285,43 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(scroll_exe);
 
     // ------------------------------------------------------------------
+    // Ejemplos de la Etapa 2: formulario, notas (lista + editor) y lista
+    // con scroll y selección
+    // ------------------------------------------------------------------
+    const ExampleExtra = struct {
+        name: []const u8,
+        source: []const u8,
+        step_name: []const u8,
+        description: []const u8,
+    };
+
+    const extra_examples = [_]ExampleExtra{
+        .{ .name = "zui-form", .source = "examples/form.zig", .step_name = "run-form", .description = "greeting form example (needs a display)" },
+        .{ .name = "zui-notes", .source = "examples/notes.zig", .step_name = "run-notes", .description = "notes example: list + editor (needs a display)" },
+        .{ .name = "zui-list", .source = "examples/list.zig", .step_name = "run-list", .description = "scrollable list example (needs a display)" },
+    };
+
+    for (extra_examples) |example| {
+        const exe = b.addExecutable(.{
+            .name = example.name,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(example.source),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{
+                    .{ .name = "zui", .module = zui_mod },
+                    .{ .name = "platform", .module = platform_mod },
+                },
+            }),
+        });
+
+        const run = b.addRunArtifact(exe);
+        b.step(example.step_name, b.fmt("Run the {s}", .{example.description}))
+            .dependOn(&run.step);
+        b.installArtifact(exe);
+    }
+
+    // ------------------------------------------------------------------
     // Instalación: `zig build` deja los binarios en zig-out/bin
     // ------------------------------------------------------------------
     b.installArtifact(image_exe);

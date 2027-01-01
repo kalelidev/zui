@@ -90,10 +90,18 @@ fn paintNode(item: layout.Placed, renderer: *Renderer, theme: Theme, interaction
             // The surface is painted in the border-box phase above, so it
             // covers the whole box instead of being clipped to the content
             // box. Only the label belongs to the content phase.
-            const label_color = if (button.enabled)
-                theme.palette.on_primary
+            // The label contrasts with the surface that is actually painted:
+            // the default primary surface carries `on_primary`, while an
+            // explicit `modifier.background` wins over the surface and
+            // therefore needs `on_background` to stay readable.
+            const label_base = if (node.modifier.background != null)
+                theme.palette.on_background
             else
-                theme.palette.on_primary.withAlpha(128);
+                theme.palette.on_primary;
+            const label_color = if (button.enabled)
+                label_base
+            else
+                label_base.withAlpha(128);
 
             // The label is centred inside the content box. `layout.zig` reserves
             // `button_padding` for it, so drawing at the content origin instead
@@ -790,4 +798,61 @@ test "painting deeper than the clip reserve allocates nothing and stays clipped"
     try std.testing.expect(Color.eql(Color.fromRgb(0x242424), renderer.getPixel(35, 35)));
     // (5, 5): box 5 is the deepest painter (grey 0x060606).
     try std.testing.expect(Color.eql(Color.fromRgb(0x060606), renderer.getPixel(5, 5)));
+}
+
+test "a button label contrasts with an explicit background" {
+    // An explicit background replaces the primary surface, so the label must
+    // use on_background: on a white row, an on_primary (white) label would be
+    // invisible.
+    var storage: Node = undefined;
+    const button = component.Button.node(
+        &storage,
+        component.Key.none,
+        component.Modifier.none
+            .withSize(80, 32)
+            .withPadding(geometry.EdgeInsets.all(8))
+            .withBackground(Color.fromRgb(0xFFFFFF)),
+        "I",
+        null,
+        null,
+    );
+
+    var engine = layout.Engine.init(std.testing.allocator, .{});
+    defer engine.deinit();
+    const model = try engine.layout(button, geometry.Size.init(80, 32));
+
+    var renderer = try Renderer.init(std.testing.allocator, geometry.Size.init(80, 32));
+    defer renderer.deinit();
+    renderer.clear(Color.black);
+
+    paint(model, &renderer, Theme.light, .none);
+
+    // The premise of this fixture is that the explicit background and
+    // `on_primary` are the same white, so "no pixel is on_primary" — the
+    // assertion this test used to make — can never hold: the background itself
+    // is on_primary. Asserting the premise keeps the test honest if the
+    // palette ever changes.
+    const explicit_background = Color.fromRgb(0xFFFFFF);
+    try std.testing.expect(Color.eql(explicit_background, Theme.light.palette.on_primary));
+    try std.testing.expect(!Color.eql(explicit_background, Theme.light.palette.on_background));
+
+    // Every pixel of the button rectangle is either the label ink or the
+    // explicit background, so a label drawn in a third colour is caught too.
+    var ink_pixels: usize = 0;
+    var y: u32 = 0;
+    while (y < 32) : (y += 1) {
+        var x: u32 = 0;
+        while (x < 80) : (x += 1) {
+            const pixel = renderer.getPixel(x, y);
+            if (Color.eql(Theme.light.palette.on_background, pixel)) {
+                ink_pixels += 1;
+            } else {
+                try std.testing.expect(Color.eql(explicit_background, pixel));
+            }
+        }
+    }
+
+    // The label is actually there. Painted in `on_primary` it would be exactly
+    // the explicit background and this count would be zero.
+    try std.testing.expect(ink_pixels > 0);
 }

@@ -59,7 +59,7 @@ ZUI will draw inspiration from Jetpack Compose's declarative programming model w
 
 ## Technology Stack
 
-- **Language:** Zig 0.17.0 as the initial target, subject to toolchain availability and compatibility verification.
+- **Language:** Zig 0.17.1 as the initial target, pinned by `minimum_zig_version` in `build.zig.zon`, subject to toolchain availability and compatibility verification.
 - **Build system:** Zig's native build system using `build.zig` and `build.zig.zon`.
 - **UI API:** Native Zig functions, types, and composable components.
 - **State management:** Typed state containers and dependency tracking.

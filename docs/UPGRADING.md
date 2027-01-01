@@ -36,18 +36,22 @@ major mismatch. There is no equivalent check for the xcb libraries.
 
 ## Versions currently pinned
 
-Verified on 2026-11-16 against this machine:
+Verified on 2026-11-16 against this machine. SDL3 was re-verified on 2027-01-01
+after a system upgrade moved it from 3.4.18 to 3.4.22 and the binding was
+regenerated with the procedure below.
 
 | Library | Binding declares | System provides |
 | --- | --- | --- |
-| SDL3 | 3.4.18 (`SDL_MICRO_VERSION`) | 3.4.18 |
+| SDL3 | 3.4.22 (`SDL_MICRO_VERSION`) | 3.4.22 |
 | libxcb | — | 1.17.0 |
 | xcb-shm | — | 1.17.0 |
 | xcb-image | — | 0.4.1 |
 | xcb-keysyms | — | 0.4.1 |
 
-The match is currently exact. That is a state to maintain, not a property the
-project guarantees.
+The 2027-01-01 run of `zig build test` reported only the SDL3 row as drifted and
+nothing for the xcb libraries, so those three rows still match and were left
+untouched. The match is currently exact. That is a state to maintain, not a
+property the project guarantees.
 
 ## Regenerating the bindings
 
