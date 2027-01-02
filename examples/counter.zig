@@ -47,14 +47,12 @@ fn view(ui: *zui.Ui, state: *State, size: Size) !*const zui.Node {
     }, ui.column(.{ .spacing = 16, .alignment = .center, .cross_alignment = .center }, .{
         ui.text("ZUI counter", .{ .style = .{ .size = 28, .color = palette.on_background } }),
         ui.text(ui.fmt("Clicks: {d}", .{state.clicks}), .{ .style = .{ .size = 20, .color = palette.primary } }),
-        ui.button("Increment", onIncrement, state, .{ .modifier = Modifier.none.withSize(200, 48) }),
+        ui.button("Increment", .call(onIncrement, state), .{ .modifier = Modifier.none.withSize(200, 48) }),
     })));
 }
 
-/// The click handler. The context pointer is borrowed, never owned: `main` keeps
-/// the state alive for as long as the button can be clicked.
-fn onIncrement(context: ?*anyopaque) void {
-    const state: *State = @ptrCast(@alignCast(context.?));
+/// The click handler. It receives the typed state; `main` owns it.
+fn onIncrement(state: *State) void {
     state.clicks += 1;
 }
 

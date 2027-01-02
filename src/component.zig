@@ -360,6 +360,9 @@ pub const NodeKind = union(enum) {
         enabled: bool = true,
         on_click: ?*const fn (?*anyopaque) void = null,
         context: ?*anyopaque = null,
+        /// Handler that also receives `value`. Used when `on_click` is null.
+        on_value: ?*const fn (?*anyopaque, u64) void = null,
+        value: u64 = 0,
     },
     /// Interactive single-line text input. Edits the borrowed `state` and draws
     /// a cursor while the state has keyboard focus.

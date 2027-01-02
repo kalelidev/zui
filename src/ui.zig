@@ -22,6 +22,41 @@ pub const Error = error{ OutOfNodes, OutOfChildren, OutOfText, DuplicateKey, Tre
 const max_depth = 128;
 const empty_node: Node = .{ .kind = .{ .spacer = .{} } };
 
+/// What a button does. Handlers receive their state already typed, and `with`
+/// also carries a value (an item id, an index) inside the node itself, so no
+/// per-item context has to be stored. Nothing allocates.
+pub const Action = struct {
+    on_click: ?*const fn (?*anyopaque) void = null,
+    on_value: ?*const fn (?*anyopaque, u64) void = null,
+    context: ?*anyopaque = null,
+    value: u64 = 0,
+
+    /// A button that does nothing.
+    pub const none: Action = .{};
+
+    /// Calls `handler(state)`. `state` is borrowed.
+    pub fn call(comptime handler: anytype, state: anytype) Action {
+        const Pointer = @TypeOf(state);
+        const Trampoline = struct {
+            fn run(context: ?*anyopaque) void {
+                handler(@as(Pointer, @ptrCast(@alignCast(context.?))));
+            }
+        };
+        return .{ .on_click = Trampoline.run, .context = state };
+    }
+
+    /// Calls `handler(state, value)`. `state` is borrowed, `value` is copied.
+    pub fn with(comptime handler: anytype, state: anytype, value: u64) Action {
+        const Pointer = @TypeOf(state);
+        const Trampoline = struct {
+            fn run(context: ?*anyopaque, argument: u64) void {
+                handler(@as(Pointer, @ptrCast(@alignCast(context.?))), argument);
+            }
+        };
+        return .{ .on_value = Trampoline.run, .context = state, .value = value };
+    }
+};
+
 pub const TextOptions = struct {
     modifier: Modifier = .{},
     style: component.TextContent.TextStyle = .{},
@@ -104,18 +139,14 @@ pub const Ui = struct {
         return ui.add(options.modifier, .{ .text = .{ .text = content, .style = options.style } });
     }
 
-    pub fn button(
-        ui: *Ui,
-        label: []const u8,
-        on_click: ?component.Button.ClickHandler,
-        context: ?*anyopaque,
-        options: ButtonOptions,
-    ) *const Node {
+    pub fn button(ui: *Ui, label: []const u8, action: Action, options: ButtonOptions) *const Node {
         return ui.add(options.modifier, .{ .button = .{
             .label = label,
             .enabled = options.enabled,
-            .on_click = on_click,
-            .context = context,
+            .on_click = action.on_click,
+            .on_value = action.on_value,
+            .context = action.context,
+            .value = action.value,
         } });
     }
 
@@ -249,6 +280,41 @@ pub const Ui = struct {
 };
 
 const testing = std.testing;
+const events = @import("events.zig");
+const layout = @import("layout.zig");
+
+test "a click delivers the typed state and the value" {
+    const State = struct {
+        picked: u64 = 0,
+        plain: bool = false,
+        fn pick(state: *@This(), id: u64) void {
+            state.picked = id;
+        }
+        fn press(state: *@This()) void {
+            state.plain = true;
+        }
+    };
+    var state: State = .{};
+    var storage: Ui.Storage(4, 0) = .{};
+    var ui = Ui.init(&storage);
+    ui.begin();
+    const size: Modifier = Modifier.none.withSize(40, 20);
+    const root = try ui.finish(ui.column(.{}, .{
+        ui.button("a", .with(State.pick, &state, 42), .{ .modifier = size }),
+        ui.button("b", .call(State.press, &state), .{ .modifier = size }),
+    }));
+
+    var engine = layout.Engine.init(testing.allocator, .{});
+    defer engine.deinit();
+    const model = try engine.layout(root, .{ .width = 100, .height = 100 });
+    var dispatch: events.State = .empty;
+    for ([_]f32{ 10, 30 }) |y| {
+        _ = events.dispatch(&dispatch, model, .{ .pointer_down = .{ .position = .{ .x = 10, .y = y }, .button = .left } });
+        _ = events.dispatch(&dispatch, model, .{ .pointer_up = .{ .position = .{ .x = 10, .y = y }, .button = .left } });
+    }
+    try testing.expectEqual(@as(u64, 42), state.picked);
+    try testing.expect(state.plain);
+}
 
 test "identity is stable across rebuilds and unaffected by a conditional sibling" {
     var storage: Ui.Storage(8, 16) = .{};
@@ -257,7 +323,7 @@ test "identity is stable across rebuilds and unaffected by a conditional sibling
     for ([_]bool{ false, true }, &keys) |show, *key| {
         ui.begin();
         const warning: ?*const Node = if (show) ui.text("!", .{}) else null;
-        const button = ui.button("OK", null, null, .{});
+        const button = ui.button("OK", .none, .{});
         _ = try ui.finish(ui.column(.{}, .{ warning, button }));
         key.* = button.key;
     }

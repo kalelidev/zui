@@ -70,8 +70,8 @@ fn view(ui: *zui.Ui, state: *State, size_value: Size) !*const Node {
         labeledField(ui, "Name", &state.field_name),
         labeledField(ui, "Mood", &state.field_mood),
         ui.row(.{ .spacing = 12 }, .{
-            ui.button("Greet", onGreet, state, .{ .modifier = Modifier.none.withSize(120, 32) }),
-            ui.button("Reset", onReset, state, .{ .modifier = Modifier.none.withSize(120, 32) }),
+            ui.button("Greet", .call(onGreet, state), .{ .modifier = Modifier.none.withSize(120, 32) }),
+            ui.button("Reset", .call(onReset, state), .{ .modifier = Modifier.none.withSize(120, 32) }),
         }),
         // Blue for feedback, red for a validation error.
         ui.text(state.message(), .{ .style = .{
@@ -101,8 +101,7 @@ fn labeledField(ui: *zui.Ui, label: []const u8, state: *zui.TextFieldState) *con
 /// Validates the fields and writes the greeting. Handlers run synchronously
 /// during event dispatch; the next frame renders whatever they left in the
 /// state.
-fn onGreet(context: ?*anyopaque) void {
-    const state: *State = @ptrCast(@alignCast(context.?));
+fn onGreet(state: *State) void {
     const name = state.field_name.text();
     if (name.len == 0) {
         state.setMessage("Please enter your name first.", true);
@@ -122,8 +121,7 @@ fn onGreet(context: ?*anyopaque) void {
     state.message_is_error = false;
 }
 
-fn onReset(context: ?*anyopaque) void {
-    const state: *State = @ptrCast(@alignCast(context.?));
+fn onReset(state: *State) void {
     state.field_name.len = 0;
     state.field_name.cursor = 0;
     state.field_mood.len = 0;

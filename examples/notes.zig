@@ -40,12 +40,6 @@ const Note = struct {
     }
 };
 
-/// Per-button click context for the note list: which slot it selects.
-const SelectCtx = struct {
-    state: *State,
-    index: usize,
-};
-
 /// Everything the application owns. Lives in `main` so the tree can borrow it.
 const State = struct {
     notes: [max_notes]Note = undefined,
@@ -54,14 +48,6 @@ const State = struct {
     selected: usize = 0,
     scroll_state: zui.ScrollState = .{},
     dispatch_state: zui.DispatchState = .empty,
-    select_ctx: [max_notes]SelectCtx = undefined,
-
-    fn init(state: *State) void {
-        var index: usize = 0;
-        while (index < max_notes) : (index += 1) {
-            state.select_ctx[index] = .{ .state = state, .index = index };
-        }
-    }
 
     fn addNote(state: *State, title: []const u8, body: []const u8) void {
         if (state.count >= state.notes.len) return;
@@ -116,8 +102,8 @@ fn view(ui: *zui.Ui, state: *State, size_value: Size) !*const Node {
         }),
         ui.row(.{ .spacing = 16 }, .{ noteList(ui, state), editor(ui, state) }),
         ui.row(.{ .spacing = 12 }, .{
-            ui.button("New note", onNew, state, .{ .modifier = Modifier.none.withSize(120, 32) }),
-            ui.button("Delete note", onDelete, state, .{ .modifier = Modifier.none.withSize(120, 32) }),
+            ui.button("New note", .call(onNew, state), .{ .modifier = Modifier.none.withSize(120, 32) }),
+            ui.button("Delete note", .call(onDelete, state), .{ .modifier = Modifier.none.withSize(120, 32) }),
         }),
         ui.text(statusText(ui, state), .{ .style = .{ .size = 14, .color = Color.fromRgb(0x2962FF) } }),
     })));
@@ -127,7 +113,7 @@ fn view(ui: *zui.Ui, state: *State, size_value: Size) !*const Node {
 fn noteList(ui: *zui.Ui, state: *State) *const Node {
     var items: [max_notes]*const Node = undefined;
     for (state.notes[0..state.count], 0..) |*note, index| {
-        items[index] = ui.keyed(note.id, ui.button(note.titleSlice(), onSelect, &state.select_ctx[index], .{
+        items[index] = ui.keyed(note.id, ui.button(note.titleSlice(), .with(onSelect, state, note.id), .{
             .modifier = Modifier.none.withSize(188, 28),
         }));
     }
@@ -174,22 +160,20 @@ fn statusText(ui: *zui.Ui, state: *State) []const u8 {
     return ui.fmt("Notes: {d} — editing \"{s}\"", .{ state.count, note.titleSlice() });
 }
 
-fn onSelect(context: ?*anyopaque) void {
-    const ctx: *SelectCtx = @ptrCast(@alignCast(context.?));
-    if (ctx.index < ctx.state.count) {
-        ctx.state.selected = ctx.index;
+/// Selects by id, so a reordered or shortened list cannot pick the wrong note.
+fn onSelect(state: *State, id: u64) void {
+    for (state.notes[0..state.count], 0..) |note, index| {
+        if (note.id == id) state.selected = index;
     }
 }
 
-fn onNew(context: ?*anyopaque) void {
-    const state: *State = @ptrCast(@alignCast(context.?));
+fn onNew(state: *State) void {
     var title: [24]u8 = undefined;
     const title_text = std.fmt.bufPrint(&title, "Note {d}", .{state.count + 1}) catch return;
     state.addNote(title_text, "");
 }
 
-fn onDelete(context: ?*anyopaque) void {
-    const state: *State = @ptrCast(@alignCast(context.?));
+fn onDelete(state: *State) void {
     state.deleteSelected();
 }
 
@@ -214,7 +198,6 @@ pub fn main(init: std.process.Init) !void {
     runtime.attach(&app);
 
     var state: State = .{};
-    state.init();
     state.addNote("Buy milk", "The green one, 2 liters");
     state.addNote("Ship ZUI", "Phase 2 examples first");
     state.addNote("Call Ana", "Ask about the design review");

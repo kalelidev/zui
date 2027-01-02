@@ -40,6 +40,8 @@ pub const Theme = @import("theme.zig").Theme;
 pub const node_arena = @import("node_arena.zig");
 /// Declarative builder with automatic component identity. See `ui`.
 pub const Ui = @import("ui.zig").Ui;
+/// Typed click handler for `Ui.button`.
+pub const Action = @import("ui.zig").Action;
 
 pub const Key = component.Key;
 pub const Modifier = component.Modifier;

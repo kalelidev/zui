@@ -623,6 +623,10 @@ fn invokeClick(node: *const Node) bool {
                 handler(button.context);
                 return true;
             }
+            if (button.on_value) |handler| {
+                handler(button.context, button.value);
+                return true;
+            }
             return false;
         },
         else => return false,
