@@ -38,6 +38,8 @@ pub const Palette = color.Palette;
 pub const Theme = @import("theme.zig").Theme;
 
 pub const node_arena = @import("node_arena.zig");
+/// Declarative builder with automatic component identity. See `ui`.
+pub const Ui = @import("ui.zig").Ui;
 
 pub const Key = component.Key;
 pub const Modifier = component.Modifier;
@@ -94,6 +96,7 @@ test {
     _ = @import("theme.zig");
     _ = @import("component.zig");
     _ = @import("node_arena.zig");
+    _ = @import("ui.zig");
     _ = @import("layout.zig");
     _ = @import("text.zig");
     _ = @import("render/software.zig");

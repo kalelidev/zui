@@ -52,143 +52,51 @@ const State = struct {
     }
 };
 
-/// Every node the tree points at. Declared in `main` so the pointers stay
-/// valid for the whole frame.
-const Interface = struct {
-    root: Node = undefined,
-    column: Node = undefined,
-    title: Node = undefined,
-    hint: Node = undefined,
-    name_label: Node = undefined,
-    name_field: Node = undefined,
-    name_row: Node = undefined,
-    mood_label: Node = undefined,
-    mood_field: Node = undefined,
-    mood_row: Node = undefined,
-    greet_btn: Node = undefined,
-    reset_btn: Node = undefined,
-    buttons_row: Node = undefined,
-    status: Node = undefined,
+/// Room for one frame. Form texts are borrowed, so no formatting space is used.
+const Storage = zui.Ui.Storage(16, 0);
 
-    name_children: [2]*const Node = undefined,
-    mood_children: [2]*const Node = undefined,
-    button_children: [2]*const Node = undefined,
-    body: [6]*const Node = undefined,
+fn view(ui: *zui.Ui, state: *State, size_value: Size) !*const Node {
+    ui.begin();
+    return ui.finish(ui.box(.{
+        .modifier = Modifier.none
+            .withSize(size_value.width, size_value.height)
+            .withPadding(EdgeInsets.all(48))
+            .withBackground(Color.fromRgb(0xFAFAFA)),
+    }, ui.column(.{ .spacing = 16 }, .{
+        ui.text("GREETING FORM", .{ .style = .{ .size = 28, .color = Color.fromRgb(0x1A1A1A) } }),
+        ui.text("Fill the fields, then press Greet. Tab switches fields.", .{
+            .style = .{ .size = 12, .color = Color.fromRgb(0x666666) },
+        }),
+        labeledField(ui, "Name", &state.field_name),
+        labeledField(ui, "Mood", &state.field_mood),
+        ui.row(.{ .spacing = 12 }, .{
+            ui.button("Greet", onGreet, state, .{ .modifier = Modifier.none.withSize(120, 32) }),
+            ui.button("Reset", onReset, state, .{ .modifier = Modifier.none.withSize(120, 32) }),
+        }),
+        // Blue for feedback, red for a validation error.
+        ui.text(state.message(), .{ .style = .{
+            .size = 14,
+            .color = Color.fromRgb(if (state.message_is_error) 0xC62828 else 0x2962FF),
+        } }),
+    })));
+}
 
-    fn build(ui: *Interface, state: *State, size_value: Size) *const Node {
-        ui.title = zui.Text.node(
-            &ui.title,
-            zui.Key.init(1),
-            .{},
-            .{ .text = "GREETING FORM", .style = .{ .size = 28, .color = Color.fromRgb(0x1A1A1A) } },
-        ).*;
-
-        ui.hint = zui.Text.node(
-            &ui.hint,
-            zui.Key.init(2),
-            .{},
-            .{
-                .text = "Fill the fields, then press Greet. Tab switches fields.",
-                .style = .{ .size = 12, .color = Color.fromRgb(0x666666) },
-            },
-        ).*;
-
-        ui.name_label = zui.Text.node(
-            &ui.name_label,
-            zui.Key.init(3),
-            Modifier.none.withSize(80, 20),
-            .{ .text = "Name", .style = .{ .size = 14, .color = Color.fromRgb(0x333333) } },
-        ).*;
-
-        ui.name_field = zui.TextField.node(
-            &ui.name_field,
-            zui.Key.init(4),
-            Modifier.none
+/// A reusable component is just a function that returns a node.
+fn labeledField(ui: *zui.Ui, label: []const u8, state: *zui.TextFieldState) *const Node {
+    return ui.row(.{ .spacing = 12, .cross_alignment = .center }, .{
+        ui.text(label, .{
+            .modifier = Modifier.none.withSize(80, 20),
+            .style = .{ .size = 14, .color = Color.fromRgb(0x333333) },
+        }),
+        ui.textField(state, .{
+            .modifier = Modifier.none
                 .withSize(320, 28)
                 .withPadding(EdgeInsets.all(6))
                 .withBackground(Color.fromRgb(0xFFFFFF)),
-            &state.field_name,
-            .{ .size = 14 },
-        ).*;
-
-        ui.name_children = .{ &ui.name_label, &ui.name_field };
-        ui.name_row = zui.Row.node(&ui.name_row, zui.Key.init(5), .{}, &ui.name_children, 12, .start, .center).*;
-
-        ui.mood_label = zui.Text.node(
-            &ui.mood_label,
-            zui.Key.init(6),
-            Modifier.none.withSize(80, 20),
-            .{ .text = "Mood", .style = .{ .size = 14, .color = Color.fromRgb(0x333333) } },
-        ).*;
-
-        ui.mood_field = zui.TextField.node(
-            &ui.mood_field,
-            zui.Key.init(7),
-            Modifier.none
-                .withSize(320, 28)
-                .withPadding(EdgeInsets.all(6))
-                .withBackground(Color.fromRgb(0xFFFFFF)),
-            &state.field_mood,
-            .{ .size = 14 },
-        ).*;
-
-        ui.mood_children = .{ &ui.mood_label, &ui.mood_field };
-        ui.mood_row = zui.Row.node(&ui.mood_row, zui.Key.init(8), .{}, &ui.mood_children, 12, .start, .center).*;
-
-        ui.greet_btn = zui.Button.node(
-            &ui.greet_btn,
-            zui.Key.init(9),
-            Modifier.none.withSize(120, 32),
-            "Greet",
-            onGreet,
-            state,
-        ).*;
-
-        ui.reset_btn = zui.Button.node(
-            &ui.reset_btn,
-            zui.Key.init(10),
-            Modifier.none.withSize(120, 32),
-            "Reset",
-            onReset,
-            state,
-        ).*;
-
-        ui.button_children = .{ &ui.greet_btn, &ui.reset_btn };
-        ui.buttons_row = zui.Row.node(&ui.buttons_row, zui.Key.init(11), .{}, &ui.button_children, 12, .start, .start).*;
-
-        // The status line mirrors what the handlers wrote: blue for feedback,
-        // red for a validation error.
-        ui.status = zui.Text.node(
-            &ui.status,
-            zui.Key.init(12),
-            .{},
-            .{
-                .text = state.message(),
-                .style = .{
-                    .size = 14,
-                    .color = Color.fromRgb(if (state.message_is_error) 0xC62828 else 0x2962FF),
-                },
-            },
-        ).*;
-
-        ui.body = .{ &ui.title, &ui.hint, &ui.name_row, &ui.mood_row, &ui.buttons_row, &ui.status };
-        ui.column = zui.Column.node(&ui.column, zui.Key.init(13), .{}, &ui.body, 16, .start, .start).*;
-
-        ui.root = zui.Box.node(
-            &ui.root,
-            zui.Key.init(14),
-            Modifier.none
-                .withSize(size_value.width, size_value.height)
-                .withPadding(EdgeInsets.all(48))
-                .withBackground(Color.fromRgb(0xFAFAFA)),
-            &ui.column,
-            .start,
-            .start,
-        ).*;
-
-        return &ui.root;
-    }
-};
+            .style = .{ .size = 14 },
+        }),
+    });
+}
 
 /// Validates the fields and writes the greeting. Handlers run synchronously
 /// during event dispatch; the next frame renders whatever they left in the
@@ -246,7 +154,8 @@ pub fn main(init: std.process.Init) !void {
     var state: State = .{};
     state.init();
 
-    var ui: Interface = .{};
+    var storage: Storage = .{};
+    var ui = zui.Ui.init(&storage);
 
     // First frame up front: event dispatch needs a laid-out model.
     var model = try frame(&app, &ui, &state, runtime.size());
@@ -276,8 +185,8 @@ pub fn main(init: std.process.Init) !void {
 }
 
 /// Lays out, paints and presents one frame, returning the model for dispatch.
-fn frame(app: *zui.App, ui: *Interface, state: *State, size_value: Size) !zui.LayoutModel {
-    const root = ui.build(state, size_value);
+fn frame(app: *zui.App, ui: *zui.Ui, state: *State, size_value: Size) !zui.LayoutModel {
+    const root = try view(ui, state, size_value);
     app.interaction = state.dispatch_state.interaction();
     const model = try app.renderFrame(root);
     try app.present();

@@ -28,6 +28,8 @@ const max_notes = 6;
 /// buffer; notes are only copied inside `deleteSelected`, which re-points the
 /// borrow afterwards.
 const Note = struct {
+    /// Stable identity: it moves with the note when the list changes.
+    id: u64 = 0,
     title: [24]u8 = undefined,
     title_len: usize = 0,
     body: [96]u8 = undefined,
@@ -48,6 +50,7 @@ const SelectCtx = struct {
 const State = struct {
     notes: [max_notes]Note = undefined,
     count: usize = 0,
+    next_id: u64 = 1,
     selected: usize = 0,
     scroll_state: zui.ScrollState = .{},
     dispatch_state: zui.DispatchState = .empty,
@@ -67,6 +70,8 @@ const State = struct {
         note.title_len = written_title.len;
         const written_body = std.fmt.bufPrint(&note.body, "{s}", .{body}) catch return;
         note.body_state = zui.TextFieldState.init(&note.body);
+        note.id = state.next_id;
+        state.next_id += 1;
         note.body_state.len = written_body.len;
         note.body_state.cursor = written_body.len;
         state.selected = state.count;
@@ -93,227 +98,81 @@ const State = struct {
     }
 };
 
-/// Every node the tree points at, plus buffers for the dynamic texts.
-const Interface = struct {
-    root: Node = undefined,
-    column: Node = undefined,
-    title: Node = undefined,
-    hint: Node = undefined,
-    panels_row: Node = undefined,
-    list_box: Node = undefined,
-    list_scroll: Node = undefined,
-    list_column: Node = undefined,
-    editor_box: Node = undefined,
-    editor_column: Node = undefined,
-    editor_title: Node = undefined,
-    editor_field: Node = undefined,
-    editor_hint: Node = undefined,
-    editor_placeholder: Node = undefined,
-    new_btn: Node = undefined,
-    delete_btn: Node = undefined,
-    actions_row: Node = undefined,
-    status: Node = undefined,
+/// Room for one frame: the fixed tree, one button per note and the two
+/// formatted lines.
+const Storage = zui.Ui.Storage(24 + max_notes, 192);
 
-    note_btns: [max_notes]Node = undefined,
-    list_children: [max_notes]*const Node = undefined,
-    editor_children: [3]*const Node = undefined,
-    panel_children: [2]*const Node = undefined,
-    action_children: [2]*const Node = undefined,
-    body: [5]*const Node = undefined,
+fn view(ui: *zui.Ui, state: *State, size_value: Size) !*const Node {
+    ui.begin();
+    return ui.finish(ui.box(.{
+        .modifier = Modifier.none
+            .withSize(size_value.width, size_value.height)
+            .withPadding(EdgeInsets.all(24))
+            .withBackground(Color.fromRgb(0xFAFAFA)),
+    }, ui.column(.{ .spacing = 16 }, .{
+        ui.text("NOTES", .{ .style = .{ .size = 28, .color = Color.fromRgb(0x1A1A1A) } }),
+        ui.text("Click a note to edit it. The editor state follows the note.", .{
+            .style = .{ .size = 12, .color = Color.fromRgb(0x666666) },
+        }),
+        ui.row(.{ .spacing = 16 }, .{ noteList(ui, state), editor(ui, state) }),
+        ui.row(.{ .spacing = 12 }, .{
+            ui.button("New note", onNew, state, .{ .modifier = Modifier.none.withSize(120, 32) }),
+            ui.button("Delete note", onDelete, state, .{ .modifier = Modifier.none.withSize(120, 32) }),
+        }),
+        ui.text(statusText(ui, state), .{ .style = .{ .size = 14, .color = Color.fromRgb(0x2962FF) } }),
+    })));
+}
 
-    editor_title_buffer: [64]u8 = undefined,
-    status_buffer: [96]u8 = undefined,
+/// A scroll over one button per note, keyed by note id.
+fn noteList(ui: *zui.Ui, state: *State) *const Node {
+    var items: [max_notes]*const Node = undefined;
+    for (state.notes[0..state.count], 0..) |*note, index| {
+        items[index] = ui.keyed(note.id, ui.button(note.titleSlice(), onSelect, &state.select_ctx[index], .{
+            .modifier = Modifier.none.withSize(188, 28),
+        }));
+    }
+    const list = ui.column(.{ .spacing = 4 }, @as([]const *const Node, items[0..state.count]));
+    return ui.box(.{
+        .modifier = panel(220, 8),
+    }, ui.scroll(&state.scroll_state, .{ .modifier = Modifier.none.withSize(204, 244) }, list));
+}
 
-    fn build(ui: *Interface, state: *State, size_value: Size) *const Node {
-        ui.title = zui.Text.node(
-            &ui.title,
-            zui.Key.init(1),
-            .{},
-            .{ .text = "NOTES", .style = .{ .size = 28, .color = Color.fromRgb(0x1A1A1A) } },
-        ).*;
-
-        ui.hint = zui.Text.node(
-            &ui.hint,
-            zui.Key.init(2),
-            .{},
-            .{
-                .text = "Click a note to edit it. The editor state follows the note.",
-                .style = .{ .size = 12, .color = Color.fromRgb(0x666666) },
-            },
-        ).*;
-
-        // --- Note list: a scroll over one button per note. ---
-        var index: usize = 0;
-        while (index < state.count) : (index += 1) {
-            ui.note_btns[index] = zui.Button.node(
-                &ui.note_btns[index],
-                zui.Key.init(100 + index),
-                Modifier.none.withSize(188, 28),
-                state.notes[index].titleSlice(),
-                onSelect,
-                &state.select_ctx[index],
-            ).*;
-            ui.list_children[index] = &ui.note_btns[index];
-        }
-        ui.list_column = zui.Column.node(
-            &ui.list_column,
-            zui.Key.init(3),
-            .{},
-            ui.list_children[0..state.count],
-            4,
-            .start,
-            .start,
-        ).*;
-
-        ui.list_scroll = zui.Scroll.node(
-            &ui.list_scroll,
-            zui.Key.init(4),
-            Modifier.none.withSize(204, 244),
-            &state.scroll_state,
-            &ui.list_column,
-        ).*;
-
-        ui.list_box = zui.Box.node(
-            &ui.list_box,
-            zui.Key.init(5),
-            Modifier.none
-                .withSize(220, 260)
-                .withPadding(EdgeInsets.all(8))
-                .withBackground(Color.fromRgb(0xFFFFFF)),
-            &ui.list_scroll,
-            .start,
-            .start,
-        ).*;
-
-        // --- Editor panel: title + single-line editor (or a placeholder). ---
-        const title_text = if (state.selectedNote()) |note|
-            std.fmt.bufPrint(&ui.editor_title_buffer, "Editing: {s}", .{note.titleSlice()}) catch ""
-        else
-            std.fmt.bufPrint(&ui.editor_title_buffer, "No note selected", .{}) catch "";
-
-        ui.editor_title = zui.Text.node(
-            &ui.editor_title,
-            zui.Key.init(6),
-            .{},
-            .{ .text = title_text, .style = .{ .size = 16, .color = Color.fromRgb(0x1A1A1A) } },
-        ).*;
-
-        ui.editor_hint = zui.Text.node(
-            &ui.editor_hint,
-            zui.Key.init(7),
-            .{},
-            .{
-                .text = "Type to edit the note text.",
-                .style = .{ .size = 12, .color = Color.fromRgb(0x666666) },
-            },
-        ).*;
-
-        const editor_children_len: usize = if (state.selectedNote()) |note| blk: {
-            ui.editor_field = zui.TextField.node(
-                &ui.editor_field,
-                zui.Key.init(8),
-                Modifier.none
+fn editor(ui: *zui.Ui, state: *State) *const Node {
+    const content = if (state.selectedNote()) |note|
+        // Keyed by note, so the field's identity follows the selection.
+        ui.keyed(note.id, ui.column(.{ .spacing = 12 }, .{
+            ui.text(ui.fmt("Editing: {s}", .{note.titleSlice()}), .{
+                .style = .{ .size = 16, .color = Color.fromRgb(0x1A1A1A) },
+            }),
+            ui.textField(&note.body_state, .{
+                .modifier = Modifier.none
                     .withSize(276, 28)
                     .withPadding(EdgeInsets.all(6))
                     .withBackground(Color.fromRgb(0xF5F5F5)),
-                &note.body_state,
-                .{ .size = 14 },
-            ).*;
-            ui.editor_children[0] = &ui.editor_title;
-            ui.editor_children[1] = &ui.editor_field;
-            ui.editor_children[2] = &ui.editor_hint;
-            break :blk 3;
-        } else blk: {
-            ui.editor_placeholder = zui.Text.node(
-                &ui.editor_placeholder,
-                zui.Key.init(9),
-                .{},
-                .{
-                    .text = "Create a note with New note.",
-                    .style = .{ .size = 14, .color = Color.fromRgb(0x999999) },
-                },
-            ).*;
-            ui.editor_children[0] = &ui.editor_placeholder;
-            break :blk 1;
-        };
+                .style = .{ .size = 14 },
+            }),
+            ui.text("Type to edit the note text.", .{
+                .style = .{ .size = 12, .color = Color.fromRgb(0x666666) },
+            }),
+        }))
+    else
+        ui.column(.{}, .{ui.text("Create a note with New note.", .{
+            .style = .{ .size = 14, .color = Color.fromRgb(0x999999) },
+        })});
+    return ui.box(.{ .modifier = panel(300, 12) }, content);
+}
 
-        ui.editor_column = zui.Column.node(
-            &ui.editor_column,
-            zui.Key.init(10),
-            .{},
-            ui.editor_children[0..editor_children_len],
-            12,
-            .start,
-            .start,
-        ).*;
+fn panel(width: f32, padding: f32) Modifier {
+    return Modifier.none
+        .withSize(width, 260)
+        .withPadding(EdgeInsets.all(padding))
+        .withBackground(Color.fromRgb(0xFFFFFF));
+}
 
-        ui.editor_box = zui.Box.node(
-            &ui.editor_box,
-            zui.Key.init(11),
-            Modifier.none
-                .withSize(300, 260)
-                .withPadding(EdgeInsets.all(12))
-                .withBackground(Color.fromRgb(0xFFFFFF)),
-            &ui.editor_column,
-            .start,
-            .start,
-        ).*;
-
-        ui.panel_children = .{ &ui.list_box, &ui.editor_box };
-        ui.panels_row = zui.Row.node(&ui.panels_row, zui.Key.init(12), .{}, &ui.panel_children, 16, .start, .start).*;
-
-        // --- Actions and status. ---
-        ui.new_btn = zui.Button.node(
-            &ui.new_btn,
-            zui.Key.init(13),
-            Modifier.none.withSize(120, 32),
-            "New note",
-            onNew,
-            state,
-        ).*;
-
-        ui.delete_btn = zui.Button.node(
-            &ui.delete_btn,
-            zui.Key.init(14),
-            Modifier.none.withSize(120, 32),
-            "Delete note",
-            onDelete,
-            state,
-        ).*;
-
-        ui.action_children = .{ &ui.new_btn, &ui.delete_btn };
-        ui.actions_row = zui.Row.node(&ui.actions_row, zui.Key.init(15), .{}, &ui.action_children, 12, .start, .start).*;
-
-        const status_text = if (state.selectedNote()) |note|
-            std.fmt.bufPrint(&ui.status_buffer, "Notes: {d} — editing \"{s}\"", .{ state.count, note.titleSlice() }) catch ""
-        else
-            std.fmt.bufPrint(&ui.status_buffer, "Notes: {d}", .{state.count}) catch "";
-
-        ui.status = zui.Text.node(
-            &ui.status,
-            zui.Key.init(16),
-            .{},
-            .{ .text = status_text, .style = .{ .size = 14, .color = Color.fromRgb(0x2962FF) } },
-        ).*;
-
-        ui.body = .{ &ui.title, &ui.hint, &ui.panels_row, &ui.actions_row, &ui.status };
-        ui.column = zui.Column.node(&ui.column, zui.Key.init(17), .{}, &ui.body, 16, .start, .start).*;
-
-        ui.root = zui.Box.node(
-            &ui.root,
-            zui.Key.init(18),
-            Modifier.none
-                .withSize(size_value.width, size_value.height)
-                .withPadding(EdgeInsets.all(24))
-                .withBackground(Color.fromRgb(0xFAFAFA)),
-            &ui.column,
-            .start,
-            .start,
-        ).*;
-
-        return &ui.root;
-    }
-};
+fn statusText(ui: *zui.Ui, state: *State) []const u8 {
+    const note = state.selectedNote() orelse return ui.fmt("Notes: {d}", .{state.count});
+    return ui.fmt("Notes: {d} — editing \"{s}\"", .{ state.count, note.titleSlice() });
+}
 
 fn onSelect(context: ?*anyopaque) void {
     const ctx: *SelectCtx = @ptrCast(@alignCast(context.?));
@@ -360,7 +219,8 @@ pub fn main(init: std.process.Init) !void {
     state.addNote("Ship ZUI", "Phase 2 examples first");
     state.addNote("Call Ana", "Ask about the design review");
 
-    var ui: Interface = .{};
+    var storage: Storage = .{};
+    var ui = zui.Ui.init(&storage);
 
     // First frame up front: event dispatch needs a laid-out model.
     var model = try frame(&app, &ui, &state, runtime.size());
@@ -390,8 +250,8 @@ pub fn main(init: std.process.Init) !void {
 }
 
 /// Lays out, paints and presents one frame, returning the model for dispatch.
-fn frame(app: *zui.App, ui: *Interface, state: *State, size_value: Size) !zui.LayoutModel {
-    const root = ui.build(state, size_value);
+fn frame(app: *zui.App, ui: *zui.Ui, state: *State, size_value: Size) !zui.LayoutModel {
+    const root = try view(ui, state, size_value);
     app.interaction = state.dispatch_state.interaction();
     const model = try app.renderFrame(root);
     try app.present();

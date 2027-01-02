@@ -190,7 +190,7 @@ pub const TextFieldState = struct {
         var encoded: [4]u8 = undefined;
         const n = encodeCodepoint(codepoint, &encoded);
         if (state.len + n > state.buffer.len) return false;
-        std.mem.copyForwards(u8, state.buffer[state.cursor + n .. state.len + n], state.buffer[state.cursor..state.len]);
+        @memmove(state.buffer[state.cursor + n .. state.len + n], state.buffer[state.cursor..state.len]);
         @memcpy(state.buffer[state.cursor..state.cursor + n], encoded[0..n]);
         state.len += n;
         state.cursor += n;
@@ -907,4 +907,16 @@ test "scroll state clamps to the content it can show" {
     try std.testing.expectEqual(@as(f32, 100), state.offset);
     try std.testing.expect(state.clampTo(80, 50));
     try std.testing.expectEqual(@as(f32, 30), state.offset);
+}
+
+test "inserting in the middle shifts the tail without repeating bytes" {
+    var buffer: [16]u8 = undefined;
+    var state = TextFieldState.init(&buffer);
+    for ("abcd") |c| _ = state.insertCodepoint(c);
+    _ = state.moveLeft();
+    _ = state.moveLeft();
+    _ = state.moveLeft();
+    try std.testing.expect(state.insertCodepoint('X'));
+    try std.testing.expect(state.insertCodepoint(0xE9));
+    try std.testing.expectEqualStrings("aX\u{e9}bcd", state.text());
 }
