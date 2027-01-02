@@ -39,6 +39,11 @@ pub const Translation = struct {
     resized_size: ?geometry.Size = null,
     /// The server wants a repaint.
     needs_redraw: bool = false,
+    /// Set when the geometry may have changed without a ConfigureNotify — a
+    /// window becoming visible again after it was unmapped, where a resize can
+    /// happen without us being told. The runtime re-reads the geometry once
+    /// rather than on every poll.
+    geometry_may_be_stale: bool = false,
 };
 
 /// Translates a generic xcb event.
@@ -90,6 +95,13 @@ pub fn translate(
         },
 
         @intCast(xcb.XCB_DESTROY_NOTIFY) => .{ .quit = true },
+
+        // Mapped again after being unmapped. It may have been resized while it
+        // was not visible, and a ConfigureNotify can be missed in that state, so
+        // the geometry is re-read once when this arrives. This event was
+        // previously not translated at all: it fell through to the empty
+        // translation.
+        @intCast(xcb.XCB_MAP_NOTIFY) => .{ .needs_redraw = true, .geometry_may_be_stale = true },
 
         @intCast(xcb.XCB_FOCUS_IN) => .{ .event = .{ .focus_changed = .{ .focused = true } } },
         @intCast(xcb.XCB_FOCUS_OUT) => .{ .event = .{ .focus_changed = .{ .focused = false } } },

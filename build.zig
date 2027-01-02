@@ -79,6 +79,18 @@ pub fn build(b: *std.Build) void {
         .dependOn(&bindings_check.step);
 
     // ------------------------------------------------------------------
+    // Estado global oculto: el núcleo no debe tener `var` de ámbito de
+    // módulo (AGENTS.md, docs/CONVENTIONS.md). Igual que check-bindings,
+    // `zig build test` solo avisa y `zig build check-globals` es estricto.
+    // ------------------------------------------------------------------
+    const globals_warn = b.addSystemCommand(&.{ "sh", "tools/check-globals.sh", "--warn" });
+    test_step.dependOn(&globals_warn.step);
+
+    const globals_check = b.addSystemCommand(&.{ "sh", "tools/check-globals.sh" });
+    b.step("check-globals", "Fail when the core module holds hidden global mutable state")
+        .dependOn(&globals_check.step);
+
+    // ------------------------------------------------------------------
     // Ejemplo sin display: `zui-image` escribe un PPM
     // ------------------------------------------------------------------
     const image_exe = b.addExecutable(.{

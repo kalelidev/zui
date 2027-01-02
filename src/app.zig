@@ -167,6 +167,13 @@ pub const App = struct {
         return model;
     }
 
+    /// True when `model` came from the most recent frame this application laid
+    /// out. See `layout.Engine.isCurrent`: dispatching against anything else
+    /// reads layout memory that has already been reused.
+    pub fn isCurrentModel(app: *const App, model: Model) bool {
+        return app.engine.isCurrent(model);
+    }
+
     /// Hands the most recently rendered frame to the surface.
     pub fn present(app: *App) Error!void {
         const surface = app.surface orelse return error.SurfaceUnavailable;
@@ -807,4 +814,198 @@ test "renderFrame allocates zero bytes in steady state" {
     _ = try app.renderFrame(root);
     try std.testing.expectEqual(@as(usize, 0), counting.allocated_bytes);
     try std.testing.expectEqual(@as(usize, 0), counting.allocations);
+}
+
+test "isCurrentModel separates the current frame from an earlier one" {
+    var app = try App.init(std.testing.allocator, .{ .surface_size = Size.init(20, 20) });
+    defer app.deinit();
+
+    var storage: Node = undefined;
+    const root = component.Spacer.node(&storage, component.Key.none, Size.init(4, 4));
+
+    const first = try app.renderFrame(root);
+    try std.testing.expect(app.isCurrentModel(first));
+
+    const second = try app.renderFrame(root);
+    try std.testing.expect(app.isCurrentModel(second));
+    try std.testing.expect(!app.isCurrentModel(first));
+}
+
+test "a failed frame leaves the runtime usable and does not count the frame" {
+    var app = try App.init(std.testing.allocator, .{ .surface_size = Size.init(20, 20) });
+    defer app.deinit();
+
+    // NaN is not a usable size, so the node is rejected at the API boundary
+    // instead of being laid out and drawn.
+    var bad_storage: Node = undefined;
+    const bad = component.Box.node(
+        &bad_storage,
+        component.Key.none,
+        component.Modifier.none.withSize(std.math.nan(f32), 10),
+        null,
+        .start,
+        .start,
+    );
+
+    try std.testing.expectError(error.InvalidNode, app.renderFrame(bad));
+    // The frame counter only advances for a frame that was laid out and painted.
+    try std.testing.expectEqual(@as(usize, 0), app.stats.frames);
+
+    // Nothing was corrupted: the next valid frame renders normally.
+    var good_storage: Node = undefined;
+    const good = component.Spacer.node(&good_storage, component.Key.none, Size.init(4, 4));
+    const model = try app.renderFrame(good);
+    try std.testing.expectEqual(@as(usize, 1), app.stats.frames);
+    try std.testing.expectEqual(@as(f32, 4), model.size.width);
+}
+
+test "a present failure is reported and the runtime can try again" {
+    var recording = RecordingSurface.init(Size.init(20, 20));
+    recording.fail_with = Surface.SurfaceError.PresentFailed;
+    defer recording.deinit(std.testing.allocator);
+
+    var app = try App.init(std.testing.allocator, .{ .surface_size = Size.init(20, 20) });
+    defer app.deinit();
+    app.attachSurface(recording.surface());
+
+    var storage: Node = undefined;
+    const root = component.Spacer.node(&storage, component.Key.none, Size.init(4, 4));
+
+    try std.testing.expectError(error.PresentFailed, app.draw(root));
+    // The frame was laid out and painted, so it counts; only handing it to the
+    // surface failed.
+    try std.testing.expectEqual(@as(usize, 1), app.stats.frames);
+    try std.testing.expectEqual(@as(usize, 0), recording.present_count);
+
+    // The failure left the runtime in a state it can recover from.
+    recording.fail_with = null;
+    _ = try app.draw(root);
+    try std.testing.expectEqual(@as(usize, 2), app.stats.frames);
+    try std.testing.expectEqual(@as(usize, 1), recording.present_count);
+}
+
+test "input and scroll allocate nothing once the runtime is warm" {
+    // The frame path has had a zero-allocation test since Phase 1, but
+    // `docs/ROADMAP.md` also asks for the input and scroll paths. Neither
+    // `events.dispatch` nor the scroll helpers take an allocator, so they
+    // cannot allocate today — this asserts it through a real sequence of
+    // events rather than by inspection, because a later change could introduce
+    // an allocation without anything else failing.
+    //
+    // Uses a FailingAllocator with fail_index = max to count allocations
+    // without ever failing, the same mechanism as the frame-path test.
+    var counting = std.testing.FailingAllocator.init(std.testing.allocator, .{
+        .fail_index = std.math.maxInt(usize),
+    });
+    const gpa = counting.allocator();
+
+    var app = try App.init(gpa, .{
+        .surface_size = Size.init(200, 120),
+        .theme = Theme.light,
+    });
+    defer app.deinit();
+
+    // Every node lives in caller-provided storage: nothing here allocates.
+    var root_storage: Node = undefined;
+    var column_storage: Node = undefined;
+    var scroll_storage: Node = undefined;
+    var scrolled_storage: Node = undefined;
+    var field_storage: Node = undefined;
+    var button_storage: Node = undefined;
+    var children: [3]*const Node = undefined;
+
+    var scroll_state = component.ScrollState{};
+    var field_buffer: [16]u8 = undefined;
+    var field_state = component.TextFieldState.init(&field_buffer);
+
+    const Counter = struct {
+        clicks: usize = 0,
+        fn onClick(context: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.clicks += 1;
+        }
+    };
+    var counter = Counter{};
+
+    const scrolled_child = component.Spacer.node(&scrolled_storage, component.Key.init(4), Size.init(100, 200));
+    const scroll = component.Scroll.node(
+        &scroll_storage,
+        component.Key.init(3),
+        component.Modifier.none.withSize(100, 40),
+        &scroll_state,
+        scrolled_child,
+    );
+    const field = component.TextField.node(
+        &field_storage,
+        component.Key.init(2),
+        component.Modifier.none.withSize(100, 20),
+        &field_state,
+        .{},
+    );
+    const button = component.Button.node(
+        &button_storage,
+        component.Key.init(1),
+        component.Modifier.none.withSize(100, 20),
+        "OK",
+        Counter.onClick,
+        &counter,
+    );
+
+    children = .{ scroll, field, button };
+    const column = component.Column.node(&column_storage, component.Key.init(5), .{}, &children, 0, .start, .start);
+    const root = component.Box.node(
+        &root_storage,
+        component.Key.init(6),
+        component.Modifier.none.withSize(200, 120),
+        column,
+        .start,
+        .start,
+    );
+
+    // Warm-up frame: this is the one that allocates the framebuffer and the
+    // layout arena backing storage.
+    var state = events_mod.State.empty;
+    var model = try app.renderFrame(root);
+
+    const button_point = model.find(button).?.rect.center();
+    const field_point = model.find(field).?.rect.center();
+    const scroll_point = model.find(scroll).?.rect.center();
+
+    // From here on, nothing may allocate.
+    counting.allocated_bytes = 0;
+    counting.allocations = 0;
+
+    // Hover, press and release the button.
+    _ = events_mod.dispatch(&state, model, .{ .pointer_moved = .{ .position = button_point } });
+    _ = events_mod.dispatch(&state, model, .{ .pointer_down = .{ .position = button_point, .button = .left } });
+    _ = events_mod.dispatch(&state, model, .{ .pointer_up = .{ .position = button_point, .button = .left } });
+
+    // Focus the field, type into it, delete one character.
+    _ = events_mod.dispatch(&state, model, .{ .pointer_down = .{ .position = field_point, .button = .left } });
+    _ = events_mod.dispatch(&state, model, .{ .pointer_up = .{ .position = field_point, .button = .left } });
+    _ = events_mod.dispatch(&state, model, .{ .key_down = .{ .key = .character, .codepoint = 'h' } });
+    _ = events_mod.dispatch(&state, model, .{ .key_down = .{ .key = .character, .codepoint = 'i' } });
+    _ = events_mod.dispatch(&state, model, .{ .key_down = .{ .key = .backspace } });
+
+    // Wheel the viewport, then drag it.
+    _ = events_mod.dispatch(&state, model, .{ .pointer_scrolled = .{ .position = scroll_point, .delta_y = 1 } });
+    _ = events_mod.dispatch(&state, model, .{ .pointer_down = .{ .position = scroll_point, .button = .left } });
+    _ = events_mod.dispatch(&state, model, .{ .pointer_moved = .{
+        .position = geometry.Point.init(scroll_point.x, scroll_point.y - 10),
+    } });
+    _ = events_mod.dispatch(&state, model, .{ .pointer_up = .{ .position = scroll_point, .button = .left } });
+
+    // And redraw with the state those events produced.
+    app.interaction = state.interaction();
+    model = try app.renderFrame(root);
+
+    // The sequence has to have actually done something. Without these three
+    // assertions "no allocations" could be true because nothing happened.
+    try std.testing.expectEqual(@as(usize, 1), counter.clicks);
+    try std.testing.expectEqualStrings("h", field_state.text());
+    try std.testing.expect(scroll_state.offset != 0);
+
+    // None of it allocated.
+    try std.testing.expectEqual(@as(usize, 0), counting.allocations);
+    try std.testing.expectEqual(@as(usize, 0), counting.allocated_bytes);
 }

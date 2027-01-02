@@ -266,9 +266,47 @@ measurement includes X server round-trips, not just framework initialisation.
 
 An open, idle `zui-x11` window: 1 scheduler tick over 5 s = **0.20 % CPU**.
 
+Re-measured on 2027-01-02 with the procedure below, X11, ReleaseFast: **0.00 % in
+three consecutive 5 s samples**, with the pointer still and away from the
+window. Moving the pointer far from the window measured 0.00 % as well, so
+nothing wakes the process when it is not addressed.
+
+| Sample | Pointer | CPU |
+| --- | --- | --- |
+| 1 | still, away from the window | 0.00 % |
+| 2 | still, away from the window | 0.00 % |
+| 3 | still, away from the window | 0.00 % |
+| control | moving, far from the window | 0.00 % |
+| control | moving, inside the window | 14.20 % |
+
+The last row is the example, not the framework: `examples/x11.zig` sets `dirty`
+for every event it polls, so each pointer motion repaints the whole 640x420
+window and uploads it through MIT-SHM. The framework itself repaints only when
+`events.dispatch` reports `needs_redraw`.
+
 Both backends block in `xcb_wait_for_event` / `SDL_WaitEvent` rather than
 polling. An earlier SDL3 loop busy-spun at 84 %; that is fixed and must not
 regress.
+
+### Measuring it
+
+```sh
+zig build -Doptimize=ReleaseFast
+DISPLAY=:0 ./zig-out/bin/zui-x11 & pid=$!
+sleep 5                                   # let it settle; 1 s is not enough
+kill -0 $pid >/dev/null || echo "did not start"
+t1=$(awk '{print $14+$15}' /proc/$pid/stat); sleep 5
+kill -0 $pid >/dev/null || echo "window closed mid-sample, discard this one"
+t2=$(awk '{print $14+$15}' /proc/$pid/stat)
+awk -v d=$((t2-t1)) 'BEGIN { printf "%.2f %%\n", d/5 }'
+kill $pid
+```
+
+Two traps this procedure is written around. A reading of 0.00 % is also what a
+process that never started produces, because `awk` reads a missing
+`/proc/$pid/stat` as an empty string and the arithmetic treats that as zero — so
+check the process is alive, and give it five seconds rather than one. And a
+window closed during the sample produces the same false zero.
 
 ## Memory
 
@@ -324,4 +362,70 @@ kill $pid
 - `std.time.nanoTimestamp` does not exist in Zig 0.17.0; timing uses
   `std.Io.Timestamp` (monotonic, no wall-clock jumps).
 - No regression baseline is recorded yet. Phase 2 will need one, since
-  recomposition changes the per-frame path.
+  recomposition changes the per-frame path. See *Regression baseline* below for
+  the procedure and the table that has to be filled in.
+
+## Regression baseline
+
+A baseline is a recorded run that later runs are compared against. Without one,
+a change that makes layout or paint twice as slow passes unnoticed, because
+every absolute number in this document was measured on a different day, on a
+different machine, or before the last ten changes.
+
+**The point of a baseline is the comparison, not the absolute number.** Absolute
+times vary with the machine, the kernel and whatever else is running; the ratio
+between two runs on the same machine does not.
+
+### Procedure
+
+Run this on the same machine, with nothing else heavy running, and record the
+result in the table below. Repeat three times and keep the median — a single run
+of a few thousand iterations moves by several percent on its own.
+
+```sh
+zig build -Doptimize=ReleaseFast
+zig build run-bench-headless -Doptimize=ReleaseFast
+```
+
+The harness prints p50 and p95 per workload. What matters for a baseline is
+**p50 per workload**: it is the number the 4 ms frame budget is written against,
+and it is far less noisy than p95.
+
+Record, for each run:
+
+- date, `zig version`, build mode, and the machine (CPU model, core count);
+- p50 for every workload the harness prints;
+- the commit the numbers belong to.
+
+### Baseline table
+
+No run has been recorded in this section yet, so every cell is deliberately
+empty rather than filled with an estimate. Fill it from an actual run; do not
+copy numbers from the sections above, which were produced by other builds on
+other days.
+
+| Field | Value |
+| --- | --- |
+| Date | _not recorded_ |
+| Commit | _not recorded_ |
+| Zig | _not recorded_ |
+| Build mode | ReleaseFast |
+| Machine | _not recorded_ |
+
+| Workload | p50 | p95 |
+| --- | --- | --- |
+| _one row per workload the harness prints_ | | |
+
+### When to re-record
+
+Re-record the baseline when a change is meant to move the numbers — a layout or
+paint optimization — or when the machine or toolchain changes. Do not re-record
+after every commit: a baseline that is refreshed whenever it is inconvenient
+stops being a baseline.
+
+### Comparing against it
+
+A regression is a **p50 that grows by more than 25 % on the same machine and
+build mode**, in two consecutive runs. Smaller differences are noise at this
+sample size. A regression that clears the threshold twice is a real one and
+should be explained before the change lands.

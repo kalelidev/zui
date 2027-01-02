@@ -292,6 +292,38 @@ pub const DragScroll = struct {
 /// default text size, matching what desktop toolkits do.
 pub const wheel_step_px: f32 = 60;
 
+/// What `dispatchIfCurrent` decided.
+pub const GuardedDispatch = struct {
+    outcome: Outcome = .{},
+    /// True when the model was not the current frame's. Nothing was dispatched:
+    /// hit-testing a stale model reads layout memory the engine has since
+    /// reused, and the nodes it points at have usually been rebuilt in place.
+    stale_model: bool = false,
+};
+
+/// Dispatches `event` only when `model` is the current frame's.
+///
+/// `current_generation` is the generation of the frame that was actually laid
+/// out — `app.engine.generation` after `renderFrame`. A loop that always lays
+/// out before dispatching can keep calling `dispatch`; this is for loops where
+/// an event can arrive after the tree was rebuilt but before the next frame
+/// exists, which is exactly when the previous model is dangling.
+///
+/// Held node pointers were already re-validated by key and kind before a click
+/// or a scroll step (`State.pressed_key`, `DragScroll`). This closes the other
+/// half: the model itself.
+pub fn dispatchIfCurrent(
+    state: *State,
+    model: Model,
+    current_generation: u64,
+    event: Event,
+) GuardedDispatch {
+    if (model.generation == 0 or model.generation != current_generation) {
+        return .{ .stale_model = true };
+    }
+    return .{ .outcome = dispatch(state, model, event) };
+}
+
 /// Dispatches one event against a laid-out model.
 ///
 /// Returns what the runtime should do next. Callback errors are the
@@ -1485,4 +1517,33 @@ test "hovering an unkeyed button records its address and asks for a redraw" {
     const leave = dispatch(&state, model, .{ .pointer_moved = .{ .position = Point.init(90, 35) } });
     try std.testing.expect(leave.needs_redraw);
     try std.testing.expect(state.hovered_node == null);
+}
+test "dispatchIfCurrent refuses a model from an earlier frame" {
+    var storage: Node = undefined;
+    const button = component.Button.node(&storage, component.Key.init(1), component.Modifier.none.withSize(20, 20), "OK", null, null);
+
+    var engine = layout_mod.Engine.init(std.testing.allocator, .{});
+    defer engine.deinit();
+
+    const first = try engine.layout(button, Size.init(40, 40));
+    const second = try engine.layout(button, Size.init(40, 40));
+
+    var state = State.empty;
+    const position = Point.init(10, 10);
+
+    // The current model dispatches normally.
+    const ok = dispatchIfCurrent(&state, second, engine.generation, .{ .pointer_moved = .{ .position = position } });
+    try std.testing.expect(!ok.stale_model);
+    try std.testing.expect(ok.outcome.needs_redraw);
+
+    // The earlier one is refused before anything touches it.
+    const stale = dispatchIfCurrent(&state, first, engine.generation, .{ .pointer_down = .{ .position = position, .button = .left } });
+    try std.testing.expect(stale.stale_model);
+    try std.testing.expect(!stale.outcome.needs_redraw);
+    try std.testing.expect(state.pressed == null);
+
+    // A model that never came from an engine is refused too.
+    const never = dispatchIfCurrent(&state, .{ .items = &.{}, .size = Size.zero, .generation = 0 }, engine.generation, .{ .close_requested = {} });
+    try std.testing.expect(never.stale_model);
+    try std.testing.expect(!never.outcome.should_close);
 }

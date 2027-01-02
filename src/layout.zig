@@ -91,7 +91,9 @@ pub const Model = struct {
     items: []const Placed,
     /// Size of the laid-out root.
     size: Size,
-    /// Layout generation from the engine that produced this model.
+    /// Layout generation from the engine that produced this model. Compare it
+    /// against `Engine.generation` — or call `Engine.isCurrent` — before using a
+    /// model that may not be the current frame's.
     generation: u64 = 0,
 
     /// Last placement for a node, or null when it was not part of the frame.
@@ -133,6 +135,19 @@ pub const Engine = struct {
             .options = options,
             .items = std.ArrayList(Placed){ .items = &.{}, .capacity = 0, .pointer_stability = .{} },
         };
+    }
+
+    /// True when `model` is the result of this engine's most recent `layout`
+    /// call.
+    ///
+    /// A model from an earlier frame must not be dispatched against. Its `items`
+    /// slice points into this engine's arena, which every `layout` call resets,
+    /// and the nodes it refers to have usually been rebuilt in place since — so
+    /// hit-testing it reads memory that has been reused and returns plausible
+    /// nonsense instead of an error. The generation turns that mistake into a
+    /// question with an answer.
+    pub fn isCurrent(engine: *const Engine, model: Model) bool {
+        return model.generation != 0 and model.generation == engine.generation;
     }
 
     pub fn deinit(engine: *Engine) void {
@@ -890,4 +905,26 @@ test "tree depth limit prevents stack overflow" {
         .start,
     );
     try std.testing.expectError(Error.TreeTooDeep, engine.layout(too_deep_box, Size.init(100, 100)));
+}
+
+test "a model knows whether it is the current frame's" {
+    var storage: Node = undefined;
+    const root = component.Spacer.node(&storage, component.Key.init(1), Size.init(10, 10));
+
+    var engine = Engine.init(std.testing.allocator, .{});
+    defer engine.deinit();
+
+    const first = try engine.layout(root, Size.init(100, 100));
+    try std.testing.expect(engine.isCurrent(first));
+    try std.testing.expect(first.generation != 0);
+
+    // Laying out again resets the arena the first model points into, so it is no
+    // longer safe to dispatch against even though its contents still look valid.
+    const second = try engine.layout(root, Size.init(100, 100));
+    try std.testing.expect(engine.isCurrent(second));
+    try std.testing.expect(!engine.isCurrent(first));
+    try std.testing.expect(second.generation > first.generation);
+
+    // A model that was never produced by an engine is never current.
+    try std.testing.expect(!engine.isCurrent(.{ .items = &.{}, .size = Size.zero, .generation = 0 }));
 }

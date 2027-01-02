@@ -50,6 +50,14 @@ pub const Surface = struct {
     depth: u8,
     width: u16,
     height: u16,
+    /// Set when the geometry may have changed without us being told — a window
+    /// resized while unmapped, where a ConfigureNotify can be missed. Cleared
+    /// when the size is re-read or when a ConfigureNotify arrives.
+    ///
+    /// This is what keeps a synchronous round-trip to the X server out of the
+    /// input path: `pollEvent` used to re-read the geometry on every call, so
+    /// every pointer motion event paid for a request and a reply.
+    size_stale: bool = false,
 
     /// Byte offset of each channel inside one 32-bit pixel, derived from the
     /// visual's masks. The X server does not use RGBA memory order on every
@@ -613,6 +621,17 @@ pub const Surface = struct {
     }
 
     /// Reads the current window geometry from the server.
+    /// True when the geometry has to be re-read from the server. Split from
+    /// `syncSize` so the decision can be exercised without a connection.
+    pub fn needsGeometryRefresh(surface: *const Surface) bool {
+        return surface.size_stale;
+    }
+
+    /// Records that the geometry may no longer be what we have.
+    pub fn markSizeStale(surface: *Surface) void {
+        surface.size_stale = true;
+    }
+
     pub fn syncSize(surface: *Surface) void {
         const cookie = xcb.xcb_get_geometry(surface.connection, surface.window);
         const reply = xcb.xcb_get_geometry_reply(surface.connection, cookie, null);
@@ -672,4 +691,28 @@ test "vtable exposes the instance size through type erasure" {
     try std.testing.expectEqual(@as(f32, 320), erased.size().width);
     try std.testing.expectEqual(@as(f32, 200), erased.size().height);
     _ = &surface;
+}
+
+test "the geometry is re-read only when it may have changed" {
+    // No connection here, so nothing may reach `syncSize`: the point is that a
+    // known size costs nothing. Every pointer motion event used to pay for a
+    // synchronous `xcb_get_geometry` round-trip because `pollEvent` called
+    // `syncSize` unconditionally.
+    var surface: Surface = .{
+        .connection = null,
+        .window = 0,
+        .gc = 0,
+        .depth = 0,
+        .width = 800,
+        .height = 600,
+    };
+
+    // A freshly built surface knows its size: `init` queried it and every
+    // ConfigureNotify keeps it current.
+    try std.testing.expect(!surface.needsGeometryRefresh());
+
+    // Only something that can hide a resize — a window being mapped again, for
+    // instance — marks it, and then exactly one refresh is due.
+    surface.markSizeStale();
+    try std.testing.expect(surface.needsGeometryRefresh());
 }

@@ -80,9 +80,16 @@ pub const Runtime = struct {
         while (xcb.xcb_poll_for_event(runtime.surface.connection)) |native| {
             if (runtime.handleNative(native)) |event| return event;
         }
-        // The window manager may have resized the window while we were idle;
-        // re-read the size so the next frame lays out at the right dimensions.
-        runtime.surface.syncSize();
+        // Re-read the geometry only when it may actually have changed. Doing it
+        // on every call meant a synchronous request and reply to the X server for
+        // every batch of events, pointer motion included — measurable as CPU
+        // that rose whenever the mouse moved. `init` queries the size once and
+        // every ConfigureNotify keeps it current, so the only gap is a window
+        // resized while it was unmapped, which marks the size stale.
+        if (runtime.surface.needsGeometryRefresh()) {
+            runtime.surface.size_stale = false;
+            runtime.surface.syncSize();
+        }
         return null;
     }
 
@@ -128,8 +135,14 @@ pub const Runtime = struct {
         if (translation.resized_size) |size_value| {
             runtime.surface.width = @intFromFloat(size_value.width);
             runtime.surface.height = @intFromFloat(size_value.height);
+            // A ConfigureNotify is the server stating the new geometry, so
+            // whatever made the size look stale is settled.
+            runtime.surface.size_stale = false;
             runtime.needs_redraw = true;
             return .{ .resized = .{ .size = size_value } };
+        }
+        if (translation.geometry_may_be_stale) {
+            runtime.surface.markSizeStale();
         }
 
         return translation.event;
