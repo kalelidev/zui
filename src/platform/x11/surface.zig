@@ -699,7 +699,10 @@ test "the geometry is re-read only when it may have changed" {
     // synchronous `xcb_get_geometry` round-trip because `pollEvent` called
     // `syncSize` unconditionally.
     var surface: Surface = .{
-        .connection = null,
+        .connection = undefined,
+        .screen = undefined,
+        .wm_protocols = 0,
+        .wm_delete_window = 0,
         .window = 0,
         .gc = 0,
         .depth = 0,
