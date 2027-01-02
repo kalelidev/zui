@@ -1,9 +1,13 @@
 //! Counter example: a button, a click handler and a label that shows the count.
 //!
 //! Demonstrates the smallest complete interactive application: state owned by
-//! `main`, a tree rebuilt in place every frame, a click handler that mutates that
-//! state, and event dispatch. There is no reactive state anywhere (that is
-//! Phase 3): the loop redraws when dispatch says an event changed something.
+//! `main`, a tree rebuilt every frame out of a `NodeArena`, a click handler that
+//! mutates that state, and event dispatch. There is no reactive state anywhere
+//! (that is Phase 3): the loop redraws when dispatch says an event changed
+//! something.
+//!
+//! The tree is built with `NodeArena` rather than with one struct field per
+//! node, which is the pattern the other examples had to spell out by hand.
 //!
 //! Requires a graphical session (DISPLAY).
 //! Run: zig build run-counter
@@ -12,7 +16,6 @@ const std = @import("std");
 const zui = @import("zui");
 const platform = @import("platform");
 
-const Node = zui.Node;
 const Modifier = zui.Modifier;
 const EdgeInsets = zui.EdgeInsets;
 const Size = zui.Size;
@@ -20,6 +23,12 @@ const Key = zui.Key;
 
 const window_width: u16 = 640;
 const window_height: u16 = 420;
+
+/// How many nodes and child pointers one frame needs. Size these for the deepest
+/// frame the application can build: the arena reports `OutOfNodes` rather than
+/// writing past the end, and `peak_nodes` says what the real high-water mark is.
+const max_nodes = 8;
+const max_children = 8;
 
 /// Application state. It lives in `main` so that everything the tree borrows
 /// outlives every frame.
@@ -29,63 +38,57 @@ const State = struct {
     dispatch_state: zui.DispatchState = .empty,
 };
 
-/// Every node the tree points at, plus the buffer the count label borrows.
-/// Declared in `main` so the pointers stay valid for the whole frame: a `Node`
-/// is a description, not an owner.
+/// Everything one frame's tree borrows. The arena owns the nodes; this owns the
+/// buffers the arena hands out and the strings the nodes borrow.
 const Interface = struct {
-    root: Node = undefined,
-    column: Node = undefined,
-    title: Node = undefined,
-    count: Node = undefined,
-    button: Node = undefined,
-    children: [3]*const Node = undefined,
+    node_storage: [max_nodes]zui.Node = undefined,
+    child_storage: [max_children]*const zui.Node = undefined,
+    arena: zui.NodeArena = undefined,
     /// Storage for the formatted count. The text node borrows the slice, so it
     /// has to live here rather than in a local of `build`.
     count_buffer: [32]u8 = undefined,
 
-    fn build(ui: *Interface, state: *State, size_value: Size) *const Node {
-        const palette = zui.Theme.light.palette;
+    fn init(ui: *Interface) void {
+        ui.arena = zui.NodeArena.init(&ui.node_storage, &ui.child_storage);
+    }
 
-        ui.title = zui.Text.node(
-            &ui.title,
-            Key.init(1),
-            .{},
-            .{ .text = "ZUI counter", .style = .{ .size = 28, .color = palette.on_background } },
-        ).*;
+    fn build(ui: *Interface, state: *State, size_value: Size) !*const zui.Node {
+        const palette = zui.Theme.light.palette;
+        const arena = &ui.arena;
+        arena.reset();
+
+        const title = try arena.text(Key.init(1), .{}, .{
+            .text = "ZUI counter",
+            .style = .{ .size = 28, .color = palette.on_background },
+        });
 
         const count_text = std.fmt.bufPrint(&ui.count_buffer, "Clicks: {d}", .{state.clicks}) catch "";
-        ui.count = zui.Text.node(
-            &ui.count,
-            Key.init(2),
-            .{},
-            .{ .text = count_text, .style = .{ .size = 20, .color = palette.primary } },
-        ).*;
+        const count = try arena.text(Key.init(2), .{}, .{
+            .text = count_text,
+            .style = .{ .size = 20, .color = palette.primary },
+        });
 
-        ui.button = zui.Button.node(
-            &ui.button,
+        const button = try arena.button(
             Key.init(3),
             Modifier.none.withSize(200, 48),
             "Increment",
             onIncrement,
             state,
-        ).*;
+        );
 
-        ui.children = .{ &ui.title, &ui.count, &ui.button };
-        ui.column = zui.Column.node(&ui.column, Key.init(4), .{}, &ui.children, 16, .center, .center).*;
+        const items = try arena.children(&.{ title, count, button });
+        const column = try arena.column(Key.init(4), .{}, items, 16, .center, .center);
 
-        ui.root = zui.Box.node(
-            &ui.root,
+        return arena.box(
             Key.init(5),
             Modifier.none
                 .withSize(size_value.width, size_value.height)
                 .withPadding(EdgeInsets.all(48))
                 .withBackground(palette.background),
-            &ui.column,
+            column,
             .center,
             .center,
-        ).*;
-
-        return &ui.root;
+        );
     }
 };
 
@@ -118,6 +121,7 @@ pub fn main(init: std.process.Init) !void {
 
     var state: State = .{};
     var ui: Interface = .{};
+    ui.init();
 
     // The first frame has to exist before the first event can be dispatched:
     // hit-testing and dispatch work against a laid-out model.
@@ -154,7 +158,7 @@ pub fn main(init: std.process.Init) !void {
 
 /// Lays out, paints and presents one frame, returning the model dispatch needs.
 fn frame(app: *zui.App, ui: *Interface, state: *State, size_value: Size) !zui.LayoutModel {
-    const root = ui.build(state, size_value);
+    const root = try ui.build(state, size_value);
     app.interaction = state.dispatch_state.interaction();
     const model = try app.renderFrame(root);
     try app.present();

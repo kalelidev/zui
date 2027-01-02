@@ -162,14 +162,18 @@ fn paintTextField(renderer: *Renderer, content: Rect, field: component.TextField
     const ink_width: f32 = @floatFromInt(@as(u32, text.glyph_width) * scale);
     const glyph_line: f32 = @floatFromInt(@as(u32, text.glyph_height) * scale);
 
-    // Same geometry the renderer's line drawing uses: a whole-pixel origin and
-    // the narrower of the content box and the active clip as the right edge.
+    // Same geometry the renderer's line drawing uses, and the same distinction
+    // between the two positions (see `render/software.zig::drawText`): the fit
+    // decision is made against `content.x`, where layout placed the field, while
+    // the glyphs are blitted on a whole pixel at `x0`. Rounding first would push
+    // the last cell past the clip and drop it whenever the field lands on a
+    // fractional coordinate.
     const x0 = @round(content.x);
     const clip_right = @min(content.x + content.width, renderer.currentClip().right());
 
     // How many cells fit with their whole ink inside the box.
     var fit: usize = 0;
-    var edge = x0;
+    var edge = content.x;
     while (edge + ink_width <= clip_right) : (fit += 1) {
         edge += cell_width;
     }
@@ -199,8 +203,13 @@ fn paintTextField(renderer: *Renderer, content: Rect, field: component.TextField
         }
     }
 
+    // The exact origin, not `x0`: `drawText` makes its own fit decision against
+    // the position it is given, so handing it a pre-rounded x would round the
+    // origin a second time and drop the last cell all over again — the very
+    // defect this function was fixed for. `x0` is still what the caret uses,
+    // because a one-pixel bar has to land on a whole pixel.
     renderer.drawText(
-        geometry.Point.init(x0, content.y),
+        geometry.Point.init(content.x, content.y),
         state.text()[start_byte..end_byte],
         fill,
         style.size,
@@ -950,4 +959,111 @@ test "a disabled button shows no hover or press feedback" {
         .pressed_node = disabled,
     });
     try std.testing.expect(Color.eql(plain_disabled, renderer.getPixel(2, 38)));
+}
+
+/// Counts the pixels that are not the background, in the text band of a
+/// 40x20 framebuffer cleared to black.
+fn inkPixels(renderer: *const Renderer) usize {
+    var count: usize = 0;
+    var y: u32 = 0;
+    while (y < 20) : (y += 1) {
+        var x: u32 = 0;
+        while (x < 40) : (x += 1) {
+            if (!Color.eql(Color.black, renderer.getPixel(x, y))) count += 1;
+        }
+    }
+    return count;
+}
+
+/// Renders `child` inside a box padded by `padding` on every side and returns
+/// how many pixels of text ink reached the framebuffer.
+fn inkWithPadding(padding: f32, child: *const Node, storage: *Node) !usize {
+    const root = component.Box.node(
+        storage,
+        component.Key.none,
+        component.Modifier.none.withPadding(geometry.EdgeInsets.all(padding)),
+        child,
+        .start,
+        .start,
+    );
+
+    var engine = layout.Engine.init(std.testing.allocator, .{});
+    defer engine.deinit();
+    const model = try engine.layout(root, geometry.Size.init(40, 20));
+
+    var renderer = try Renderer.init(std.testing.allocator, geometry.Size.init(40, 20));
+    defer renderer.deinit();
+    renderer.clear(Color.black);
+    paint(model, &renderer, Theme.light, .none);
+    return inkPixels(&renderer);
+}
+
+test "a line that fits its box is not elided at a fractional origin" {
+    // Regression for a defect seen in a running window on 2027-01-02: the same
+    // label lost its tail at some window sizes and kept it at others, and two
+    // labels swapped as the window was resized.
+    //
+    // `drawText` rounded the origin with `@round` *before* deciding how many
+    // cells fit. Layout measures text at its exact position, so rounding the
+    // origin right by up to half a pixel pushed the last cell past `clip_right`
+    // and elided a line that fits exactly. The fraction depends on the window
+    // size, which is what made the symptom move around.
+    //
+    // The assertion is a comparison rather than a pixel coordinate: the same
+    // label rendered at a whole-pixel origin and at a fractional one has to
+    // produce nearly the same amount of ink. Only the integer clipping of the
+    // rightmost column may differ; an elided line loses a whole glyph.
+    var text_storage: Node = undefined;
+    const label = component.Text.node(
+        &text_storage,
+        component.Key.none,
+        .{},
+        .{ .text = "AAAA", .style = .{ .size = 7, .color = Color.white } },
+    );
+
+    var box_a: Node = undefined;
+    var box_b: Node = undefined;
+    const whole_pixel = try inkWithPadding(0, label, &box_a);
+    const fractional = try inkWithPadding(0.5, label, &box_b);
+
+    try std.testing.expect(whole_pixel > 0);
+    // Allow the rightmost column of one glyph to be clipped, and nothing more.
+    // The counts are printed only when this fails, so a regression reports what
+    // it actually measured instead of just the line it gave up on.
+    if (fractional + 8 < whole_pixel) {
+        std.debug.print("\n  ink at a whole pixel: {d}, at a fractional one: {d}\n", .{ whole_pixel, fractional });
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "a text field keeps its last cell at a fractional origin" {
+    // The same defect in `paintTextField`, twice over: the visible window was
+    // computed from a rounded origin, and the origin handed to `drawText` was
+    // rounded as well, so the line was elided inside `drawText` even after the
+    // fit loop here was corrected.
+    var buffer: [8]u8 = undefined;
+    var field_state = component.TextFieldState.init(&buffer);
+    _ = field_state.insertCodepoint('A');
+    _ = field_state.insertCodepoint('A');
+    _ = field_state.insertCodepoint('A');
+
+    var field_storage: Node = undefined;
+    const field = component.TextField.node(
+        &field_storage,
+        component.Key.init(1),
+        .{},
+        &field_state,
+        .{ .size = 7, .color = Color.white },
+    );
+
+    var box_a: Node = undefined;
+    var box_b: Node = undefined;
+    const whole_pixel = try inkWithPadding(0, field, &box_a);
+    const fractional = try inkWithPadding(0.5, field, &box_b);
+
+    try std.testing.expect(whole_pixel > 0);
+    if (fractional + 8 < whole_pixel) {
+        std.debug.print("\n  ink at a whole pixel: {d}, at a fractional one: {d}\n", .{ whole_pixel, fractional });
+        return error.TestUnexpectedResult;
+    }
 }

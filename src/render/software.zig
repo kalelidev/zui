@@ -391,7 +391,20 @@ pub const Renderer = struct {
         const scale = text.scaleFor(font_size);
         const advance_y = text.lineAdvance(font_size, line_height);
         const clip_right = renderer.currentClip().right();
-        const x0 = @round(origin.x);
+        // Two different positions, and the difference matters. `origin.x` is
+        // where the layout engine placed the text, and that is what the
+        // decision "how many cells fit" has to be made against. `pen_x0` is
+        // where the glyphs are actually blitted, on a whole pixel.
+        //
+        // Rounding before the fit decision moves the origin right by up to half
+        // a pixel, which is enough to push the last cell past `clip_right` and
+        // elide a line that layout measured as fitting exactly. Because the
+        // fraction depends on the window size, a label then loses its tail at
+        // some sizes and keeps it at others, and two labels swap as the window
+        // is resized. `blitGlyph` clips per pixel, so starting the pen on a
+        // whole pixel is safe either way.
+        const exact_x = origin.x;
+        const pen_x0 = @round(origin.x);
         const y0 = @round(origin.y);
 
         // Lines split on raw 0x0A bytes: UTF-8 continuation bytes are always
@@ -403,7 +416,7 @@ pub const Renderer = struct {
             while (line_end < content.len and content[line_end] != '\n') : (line_end += 1) {}
 
             const y = y0 + @as(f32, @floatFromInt(line_index)) * advance_y;
-            renderer.drawTextLine(content[line_start..line_end], x0, y, scale, fill, clip_right);
+            renderer.drawTextLine(content[line_start..line_end], pen_x0, exact_x, y, scale, fill, clip_right);
 
             if (line_end >= content.len) break;
             line_start = line_end + 1;
@@ -415,7 +428,10 @@ pub const Renderer = struct {
     /// fits before `clip_right`. The line is scanned twice — once to count its
     /// cells, once to paint — so the ellipsis replaces the last visible cell
     /// instead of overdrawing an already painted glyph.
-    fn drawTextLine(renderer: *Renderer, line: []const u8, x: f32, y: f32, scale: u8, fill: Color, clip_right: f32) void {
+    /// `pen_x` is where the glyphs are blitted, on a whole pixel. `exact_x` is
+    /// the fractional position the layout engine measured against, and is what
+    /// the fit decision uses — see `drawText`.
+    fn drawTextLine(renderer: *Renderer, line: []const u8, pen_x: f32, exact_x: f32, y: f32, scale: u8, fill: Color, clip_right: f32) void {
         const ink_width: f32 = @floatFromInt(@as(u32, text.glyph_width) * scale);
         const cell_width: f32 = @floatFromInt(@as(u32, text.advance) * scale);
 
@@ -425,7 +441,7 @@ pub const Renderer = struct {
         if (cells == 0) return;
 
         var fit: usize = 0;
-        var edge = x;
+        var edge = exact_x;
         while (fit < cells) : (fit += 1) {
             if (edge + ink_width > clip_right) break;
             edge += cell_width;
@@ -435,18 +451,18 @@ pub const Renderer = struct {
         const truncated = cells > fit;
         const visible: usize = if (truncated) fit - 1 else fit;
 
-        var pen_x = x;
+        var pen = pen_x;
         var painted: usize = 0;
         var iterator = text.codepoints(line);
         while (iterator.next()) |codepoint| : (painted += 1) {
             if (painted >= visible) break;
             if (text.glyphFor(codepoint)) |glyph| {
-                renderer.blitGlyph(glyph, pen_x, y, scale, fill);
+                renderer.blitGlyph(glyph, pen, y, scale, fill);
             }
-            pen_x += cell_width;
+            pen += cell_width;
         }
         if (truncated) {
-            renderer.blitGlyph(text.ellipsis_glyph, x + @as(f32, @floatFromInt(visible)) * cell_width, y, scale, fill);
+            renderer.blitGlyph(text.ellipsis_glyph, pen_x + @as(f32, @floatFromInt(visible)) * cell_width, y, scale, fill);
         }
     }
 

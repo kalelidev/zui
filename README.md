@@ -53,7 +53,7 @@ ZUI takes the opposite stance:
 
 **In progress / Next**
 - [ ] Disabled buttons, and hover/press feedback for buttons without a `Key`
-- [ ] Less boilerplate for owning node storage across frames
+- [x] `NodeArena`: node storage without one struct field per node
 - [ ] Recorded performance regression baseline
 
 **Later**
@@ -195,6 +195,20 @@ pub fn main(init: std.process.Init) !void {
 
 Nodes are nested by pointer into caller-owned storage. A `Node` describes a component and owns nothing — that is what makes rebuilding the tree every frame cheap. Keep the storage alive for the lifetime of the frame loop.
 
+The storage can be one field per node, as above, or a `NodeArena` that hands them out from two flat buffers you own:
+
+```zig
+var node_storage: [64]zui.Node = undefined;
+var child_storage: [64]*const zui.Node = undefined;
+var arena = zui.NodeArena.init(&node_storage, &child_storage);
+
+arena.reset();  // once per frame
+const label = try arena.text(zui.Key.init(1), .{}, .{ .text = "Hello" });
+const btn = try arena.button(zui.Key.init(2), .{}, "OK", onClick, &state);
+```
+
+It never allocates, `reset()` is O(1), and running out of room is an `OutOfNodes` error rather than a write past the buffer. See `docs/RESOURCE-OWNERSHIP.md`.
+
 Swap `platform.x11` for `platform.sdl3` and nothing else changes.
 
 ## Architecture
@@ -226,6 +240,7 @@ The split is intentional: the framework core can never accidentally depend on a 
 | `color.zig` | RGBA color, palettes |
 | `theme.zig` | Theme, text styles, spacing |
 | `component.zig` | `Node`, `Key`, `Modifier` and the seven components |
+| `node_arena.zig` | `NodeArena`: caller-owned storage for one frame's nodes |
 | `layout.zig` | Measure + place engine |
 | `text.zig` | Built-in 5x7 bitmap font, UTF-8 measurement |
 | `render/software.zig` | RGBA framebuffer, fills, strokes, glyphs |

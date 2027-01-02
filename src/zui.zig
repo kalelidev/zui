@@ -37,9 +37,13 @@ pub const Color = color.Color;
 pub const Palette = color.Palette;
 pub const Theme = @import("theme.zig").Theme;
 
+pub const node_arena = @import("node_arena.zig");
+
 pub const Key = component.Key;
 pub const Modifier = component.Modifier;
 pub const Node = component.Node;
+/// Caller-owned storage for one frame's node descriptions. See `node_arena`.
+pub const NodeArena = node_arena.NodeArena;
 pub const NodeKind = component.NodeKind;
 pub const TextContent = component.TextContent;
 pub const TextFieldContent = component.TextFieldContent;
@@ -89,6 +93,7 @@ test {
     _ = @import("color.zig");
     _ = @import("theme.zig");
     _ = @import("component.zig");
+    _ = @import("node_arena.zig");
     _ = @import("layout.zig");
     _ = @import("text.zig");
     _ = @import("render/software.zig");

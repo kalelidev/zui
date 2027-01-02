@@ -1467,7 +1467,15 @@ test "hovering an unkeyed button records its address and asks for a redraw" {
 
     const summary = state.interaction();
     try std.testing.expect(summary.hovered_node == button);
-    try std.testing.expect(summary.hovered == null);
+    // The hovered key is the key of the node that was hit, and a node built
+    // without one has `Key.none` — which is not the same thing as an absent
+    // key. Dispatch stores whatever key the node carried, so the optional is
+    // present and holds the none key. `isHovered` checks the node's own key
+    // first and falls back to the address, so both representations agree. The
+    // previous version of this test expected `null` here and was wrong about
+    // what the summary contains.
+    try std.testing.expect(summary.hovered != null);
+    try std.testing.expect(summary.hovered.?.isNone());
 
     // Staying on the same node changes nothing.
     const stay = dispatch(&state, model, .{ .pointer_moved = .{ .position = center } });
